@@ -17,3 +17,35 @@ jobs:
       - run: buck2 build //...
       - run: buck2 test //...
       - run: e2e/run_local_e2e.sh "$(buck2 build //package_cache:package_cache --show-full-simple-output)"
+  # Saves a build in the real GitHub Actions cache. The next job restores it on a new machine.
+  e2e-gha-save:
+    runs-on: ubuntu-latest
+    outputs:
+      key-prefix: pc-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+      - run: mkdir e2e-artifacts && cp "$(buck2 build //package_cache:package_cache --show-full-simple-output)" e2e-artifacts/
+      - uses: ./e2e/with_gha_env
+        with:
+          command: touch e2e-artifacts/checksums && e2e/run_gha_e2e.sh save e2e-artifacts/package-cache pc-e2e-${{ github.run_id }}-${{ github.run_attempt }} e2e-artifacts/checksums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: e2e-artifacts
+  e2e-gha-restore:
+    needs: [e2e-gha-save]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+        with:
+          enable-cache: 'false'
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: e2e-artifacts
+      - run: chmod +x e2e-artifacts/package-cache
+      - uses: ./e2e/with_gha_env
+        with:
+          command: e2e/run_gha_e2e.sh restore e2e-artifacts/package-cache ${{ needs.e2e-gha-save.outputs.key-prefix }} e2e-artifacts/checksums

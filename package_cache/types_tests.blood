@@ -31,14 +31,39 @@ test "Digest.isEmpty_emptyHashWithOtherSize_returnsFalse" {
 }
 
 test "RunSummary.format_returnsOneLine" {
-    // Arrange: a different number in every field.
+    // Arrange: a different number in every field that is shown.
+    let traffic: gha_store.StoreStats = gha_store.StoreStats { metadata_calls: 11, range_calls: 12, bytes_downloaded: 13, bytes_uploaded: 14 }
     let summary: RunSummary = RunSummary {
-        action_hits: 1, action_misses: 2, blob_hits: 3, blob_misses: 4, blobs_stored: 5, bytes_read: 6, bytes_stored: 7,
+        action_hits: 1, action_misses: 2, actions_skipped: 3, disk_hits: 4, network_hits: 5, blob_misses: 6, blobs_stored: 7,
+        bytes_served: 8, demand_requested_bytes: 19, demand_unpacked_bytes: 38, packs_in_use: 9, packs_uploaded: 10,
+        packs_evicted: 16, validation_ms: 17, index_bytes_loaded: 18, index_bytes_saved: 20, traffic, startup_ms: 21,
+        flush_ms: 15, peak_rss_bytes: .Some(22),
     }
 
     // Act: render it.
-    let text: str = summary.format()
+    let parts: Vec<str> = summary.format().split("; ")
 
     // Assert: every number appears in its place.
-    assert text == "action results: 1 hits, 2 misses; blobs: 3 hits, 4 misses, 5 stored; bytes: 6 read, 7 stored"
+    assert parts == [
+        "action results: 1 hits, 2 misses, 3 not saved",
+        "blobs: 4 hits on disk, 5 hits over network, 6 misses, 7 stored",
+        "packs: 9 in use, 10 uploaded, 16 evicted",
+        "requests: 11 metadata, 12 range",
+        "bytes: 8 served, 13 downloaded, 14 uploaded",
+        "index: 18 B loaded, 20 B saved",
+        "chunk util: 50% (19/38 B)",
+        "validation: 17 ms cumulative",
+        "startup: 21 ms",
+        "flush: 15 ms",
+        "peak rss: 22 B",
+    ]
+}
+
+test "RunSummary.format_withoutDemandReadsOrRss_showsNotAvailable" {
+    // Act: render an empty summary.
+    let formatted: str = (RunSummary {}).format()
+
+    // Assert: ratios and missing peak memory are not fabricated.
+    assert formatted.contains("chunk util: n/a")
+    assert formatted.contains("peak rss: n/a")
 }

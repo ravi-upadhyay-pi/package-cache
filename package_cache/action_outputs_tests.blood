@@ -1,0 +1,85 @@
+/// Tests for the blobs and packages of action results.
+namespace package_cache
+
+test "packageDirFromPath_buckOutputPaths_returnsPackage" {
+    // Act and assert: the prefix, the target and the file are removed, with and without a configuration.
+    assert package_dir_from_path("buck-out/v2/gen/root/0123456789abcdef/crates/graph/__graph__/lib/graph.rlib") == "crates/graph"
+    assert package_dir_from_path("buck-out/v2/art/root/crates/graph/__graph__/0123456789abcdef/graph.rlib") == "crates/graph"
+    assert package_dir_from_path("buck-out/v2/gen/root/0123456789abcdef/crates/graph/graph.rlib") == "crates/graph"
+}
+
+test "packageDirFromPath_otherPaths_returnsUnknown" {
+    // Act and assert: a package in the root directory and paths outside of the output directory have none.
+    assert package_dir_from_path("buck-out/v2/gen/root/0123456789abcdef/__graph__/graph.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("crates/graph/src/deep/down/lib.rs") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("") == UNKNOWN_PACKAGE_DIR
+}
+
+test "outputBlobs_filesDirectoriesAndLogs_returnsAll" {
+    // Arrange: an action with a file, a directory and both logs.
+    let tree: Vec<u8> = tree_of(digest_of(b"top"), digest_of(b"nested"))
+    let action_result: Vec<u8> = build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_files: [build.bazel.remote.execution.v2.OutputFile { path: "${TARGET_DIR}/a/__t__/file", digest: .Some(to_proto(digest_of(b"file"))) }],
+        output_directories: [
+            build.bazel.remote.execution.v2.OutputDirectory { path: "${TARGET_DIR}/b/__t__/dir", tree_digest: .Some(to_proto(digest_of(tree.view_of()))) },
+        ],
+        stdout_digest: .Some(to_proto(digest_of(b"stdout"))),
+        stderr_digest: .Some(to_proto(digest_of(b""))),
+    })
+    let trees: Map<str, Vec<u8>> = Map.new()
+    trees.insert(digest_of(tree.view_of()).hash.clone(), tree.clone())
+
+    // Act: collect its blobs.
+    let blobs: Vec<OutputBlob> = output_blobs(action_result.view_of(), trees)?
+
+    // Assert: files in the directory belong to its package, and logs to the package of the first output.
+    assert tree_digests(action_result.view_of())? == [digest_of(tree.view_of())]
+    assert blobs == [
+        OutputBlob { digest: digest_of(b"file"), package_dir: "a" },
+        OutputBlob { digest: digest_of(b"top"), package_dir: "b" },
+        OutputBlob { digest: digest_of(b"nested"), package_dir: "b" },
+        OutputBlob { digest: digest_of(tree.view_of()), package_dir: "b" },
+        OutputBlob { digest: digest_of(b"stdout"), package_dir: "a" },
+        OutputBlob { digest: digest_of(b""), package_dir: "a" },
+    ]
+}
+
+test "outputBlobs_missingOrDamagedTree_fails" {
+    // Arrange: an action with a directory, and trees that lack it or hold other bytes for it.
+    let tree_digest: Digest = digest_of(b"tree")
+    let action_result: Vec<u8> = directory_result("${TARGET_DIR}/a/__t__/dir", tree_digest)
+    let damaged: Map<str, Vec<u8>> = Map.new()
+    damaged.insert(tree_digest.hash.clone(), b"\xff\xff")
+
+    // Act and assert: the blobs are reported as unknown.
+    assert (try output_blobs(action_result.view_of(), Map.new())) is .Err(UnreadableOutputs {})
+    assert (try output_blobs(action_result.view_of(), damaged)) is .Err(UnreadableOutputs {})
+}
+
+test "outputBlobs_damagedActionResult_fails" {
+    // Act and assert: bytes that are no message are reported.
+    assert (try output_blobs(b"\xff\xff", Map.new())) is .Err(UnreadableOutputs {})
+}
+
+test "outputBlobs_emptyDirectoryVsEmptyBlobTree_distinguishesMissingRoot" {
+    // Arrange: a valid empty directory tree (non-empty protobuf) and a zero-byte blob (missing root).
+    let empty_dir_tree: Vec<u8> = build.bazel.remote.execution.v2.Tree.encode(build.bazel.remote.execution.v2.Tree {
+        root: .Some(build.bazel.remote.execution.v2.Directory {}),
+    })
+    let empty_dir_digest: Digest = digest_of(empty_dir_tree.view_of())
+    let empty_dir_action: Vec<u8> = directory_result("${TARGET_DIR}/a/__t__/empty", empty_dir_digest)
+    let trees: Map<str, Vec<u8>> = Map.new()
+    trees.insert(empty_dir_digest.hash.clone(), empty_dir_tree.clone())
+    let zero_blob_action: Vec<u8> = directory_result("${TARGET_DIR}/a/__t__/zero", digest_of(b""))
+    let zero_trees: Map<str, Vec<u8>> = Map.new()
+    zero_trees.insert(EMPTY_BLOB_HASH.clone(), b"")
+
+    // Act: collect blobs for both actions.
+    let valid_blobs: Vec<OutputBlob> = output_blobs(empty_dir_action.view_of(), trees)?
+    let zero_outcome: Result<Vec<OutputBlob>, UnreadableOutputs> = try output_blobs(zero_blob_action.view_of(), zero_trees)
+
+    // Assert: the empty directory succeeds, while a zero-byte tree lacks a root and fails.
+    assert !empty_dir_digest.is_empty()
+    assert valid_blobs == [OutputBlob { digest: empty_dir_digest, package_dir: "a" }]
+    assert zero_outcome is .Err(UnreadableOutputs {})
+}

@@ -22,3 +22,75 @@ priv fn upload_blob(engine: Engine, bytes: [u8]) -> Digest needs { std.sys.Fs } 
 priv fn patterned_bytes(size: u64) -> Vec<u8> {
     [((i * 31 + i / 251) % 256).to_u8() for i in 0..size]
 }
+
+priv const TARGET_DIR: str = "buck-out/v2/gen/root/0123456789abcdef"
+
+/// Encodes the result of an action with one output file.
+priv fn file_result(path: str, file: Digest) -> Vec<u8> {
+    build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_files: [build.bazel.remote.execution.v2.OutputFile { path: path.clone(), digest: .Some(to_proto(file)) }],
+    })
+}
+
+/// Encodes the result of an action with one output directory.
+priv fn directory_result(path: str, tree: Digest) -> Vec<u8> {
+    build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_directories: [build.bazel.remote.execution.v2.OutputDirectory { path: path.clone(), tree_digest: .Some(to_proto(tree)) }],
+    })
+}
+
+/// Encodes a `Tree` with one file at the top and one in a subdirectory.
+priv fn tree_of(top: Digest, nested: Digest) -> Vec<u8> {
+    build.bazel.remote.execution.v2.Tree.encode(build.bazel.remote.execution.v2.Tree {
+        root: .Some(directory_with(top)),
+        children: [directory_with(nested)],
+    })
+}
+
+priv fn directory_with(file: Digest) -> build.bazel.remote.execution.v2.Directory {
+    build.bazel.remote.execution.v2.Directory { files: [build.bazel.remote.execution.v2.FileNode { name: "file", digest: .Some(to_proto(file)) }] }
+}
+
+/// What [[build]] stored.
+priv struct BuildOutputs {
+    priv file_action: Digest
+    priv directory_action: Digest
+    priv tree: Digest
+    /// The blobs of both actions, including the tree.
+    priv blobs: Vec<Digest>
+}
+
+priv fn store_at(base_url: str) -> gha_store.GhaStore {
+    gha_store.GhaStore.new(gha_store.GhaStoreConfig {
+        results_url: base_url.clone(), runtime_token: fake_gha.RUNTIME_TOKEN, key_prefix: "ci", version_salt: "salt", run_id: "42",
+    })
+}
+
+/// Stores the outputs of an action with a file and of one with a directory.
+priv fn build(engine: Engine) -> BuildOutputs needs { std.sys.Fs } fails { UploadError } {
+    let file: Digest = upload_blob(engine, b"file")?
+    let top: Digest = upload_blob(engine, b"top")?
+    let nested: Digest = upload_blob(engine, b"nested")?
+    let tree: Digest = upload_blob(engine, tree_of(top, nested).view_of())?
+    let file_action: Digest = digest_of(b"file action")
+    let directory_action: Digest = digest_of(b"directory action")
+    engine.put_action_result(file_action, file_result("${TARGET_DIR}/a/__file__/out", file))
+    engine.put_action_result(directory_action, directory_result("${TARGET_DIR}/b/__directory__/out", tree))
+    BuildOutputs { file_action, directory_action, tree: tree.clone(), blobs: [file, top, nested, tree] }
+}
+
+priv fn save_build(base_url: str, directory: str) -> BuildOutputs
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, UploadError, FlushError } {
+    let first: Engine = Engine.open_remote("${directory}/first", store_at(base_url), true)?
+    defer Engine.release(move first)
+    let built: BuildOutputs = build(first)?
+    let _ = first.flush()?
+    built
+}
+
+priv fn has_blob(engine: Engine, digest: Digest) -> bool {
+    std.sync.Shared.with_mutex(engine.state, { state =>
+        let fetched: Option<u64> = if state.fetched_blobs.get_view(digest.hash) is .Some(entry) { .Some(entry.size) } else { .None }
+        digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || fetched == .Some(digest.size) || state.index.locate(digest).is_some()
+    })
+}

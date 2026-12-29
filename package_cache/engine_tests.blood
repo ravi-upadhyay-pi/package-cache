@@ -1,8 +1,8 @@
-/// Tests for the local cache.
+/// Tests for the cache of one run, without a store.
 namespace package_cache
 
 test "Engine.getActionResult_savedAction_returnsLatestBytes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: an engine where one action was saved twice.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -13,8 +13,8 @@ test "Engine.getActionResult_savedAction_returnsLatestBytes" {
         engine.put_action_result(action, b"new")
 
         // Act: look up that action and an unknown one.
-        let found: Option<Vec<u8>> = engine.get_action_result(action)
-        let unknown: Option<Vec<u8>> = engine.get_action_result(digest_of(b"other"))
+        let found: Option<Vec<u8>> = engine.get_action_result(action)?
+        let unknown: Option<Vec<u8>> = engine.get_action_result(digest_of(b"other"))?
 
         // Assert: the latest bytes are returned, and only for the saved action.
         assert found == .Some(b"new")
@@ -23,7 +23,7 @@ test "Engine.getActionResult_savedAction_returnsLatestBytes" {
 }
 
 test "Engine.finishUpload_matchingBytes_makesBlobReadable" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: an upload that arrives in two parts.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -33,20 +33,20 @@ test "Engine.finishUpload_matchingBytes_makesBlobReadable" {
         let upload: BlobUpload = engine.begin_upload(digest)?
         upload.append(b"hello ")?
         upload.append(b"world")?
-        assert !engine.has_blob(digest)
+        assert !has_blob(engine, digest)
 
         // Act: finish it.
         engine.finish_upload(mut upload)?
 
         // Assert: the blob is now present with the same bytes.
-        assert engine.has_blob(digest)
-        let .Some(path) = engine.locate_blob(digest, digest.size) else { assert false; return }
+        assert has_blob(engine, digest)
+        let .Some(path) = engine.locate_blob(digest, digest.size)? else { assert false; return }
         assert std.sys.Fs.read(path)? == b"hello world"
     }
 }
 
 test "Engine.finishUpload_wrongBytes_leavesNothingBehind" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: an upload with the right length but the wrong content.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -61,13 +61,13 @@ test "Engine.finishUpload_wrongBytes_leavesNothingBehind" {
 
         // Assert: the blob is refused and its partial file is gone.
         assert outcome is .Err(.DigestMismatch)
-        assert !engine.has_blob(digest)
+        assert !has_blob(engine, digest)
         assert std.sys.Fs.list("${directory.path()}/staging")?.is_empty()
     }
 }
 
 test "BlobUpload.append_moreThanDeclaredSize_fails" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: an upload declared to be four bytes long.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -85,7 +85,7 @@ test "BlobUpload.append_moreThanDeclaredSize_fails" {
 }
 
 test "Engine.hasBlob_emptyBlob_isAlwaysPresent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a new engine.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -93,7 +93,7 @@ test "Engine.hasBlob_emptyBlob_isAlwaysPresent" {
         defer Engine.release(move engine)
 
         // Act: ask for the empty blob.
-        let present: bool = engine.has_blob(digest_of(b""))
+        let present: bool = has_blob(engine, digest_of(b""))
 
         // Assert: it is present although nothing was stored.
         assert present
@@ -101,7 +101,7 @@ test "Engine.hasBlob_emptyBlob_isAlwaysPresent" {
 }
 
 test "Engine.hasBlob_wrongSize_returnsFalse" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a stored blob, and its hash and the empty hash with false sizes.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -112,14 +112,40 @@ test "Engine.hasBlob_wrongSize_returnsFalse" {
 
         // Act and assert: neither false digest is found.
         for digest in forged {
-            assert !engine.has_blob(digest)
-            assert engine.locate_blob(digest, digest.size).is_none()
+            assert !has_blob(engine, digest)
+            assert engine.locate_blob(digest, digest.size)? is .None
         }
     }
 }
 
+test "unpackChunk_validRanges_returnsBlobs" {
+    // Arrange: a chunk of two blobs.
+    let compressed: Vec<u8> = compress_chunk(b"onetwo")
+    let ranges: Vec<BlobRange> = [BlobRange { hash: digest_of(b"one").hash.clone(), offset: 0, length: 3 }, BlobRange { hash: digest_of(b"two").hash.clone(), offset: 3, length: 3 }]
+
+    // Act: unpack it.
+    let blobs: Vec<FetchedBlob> = unpack_chunk(compressed.view_of(), 6, ranges.view_of())?
+
+    // Assert: both are complete.
+    assert [blob.bytes.clone() for blob in blobs] == [b"one", b"two"]
+}
+
+test "unpackChunk_wrongRangeOrHash_fails" {
+    // Arrange: a chunk, and ranges past its end or with other content than the hash says.
+    let compressed: Vec<u8> = compress_chunk(b"onetwo")
+    let hash: str = digest_of(b"two").hash
+    let ranges: Vec<BlobRange> = [
+        BlobRange { hash: hash.clone(), offset: 3, length: 4 }, BlobRange { hash: hash.clone(), offset: 7, length: 0 }, BlobRange { hash: hash.clone(), offset: 0, length: 3 },
+    ]
+
+    // Act and assert: each one is reported.
+    for range in ranges {
+        assert (try unpack_chunk(compressed.view_of(), 6, [range.clone()])) is .Err(CorruptChunk {})
+    }
+}
+
 test "Engine.open_directoryInUse_startsEmptyAndKeepsFiles" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a directory where another engine stored a blob.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -132,14 +158,14 @@ test "Engine.open_directoryInUse_startsEmptyAndKeepsFiles" {
         defer Engine.release(move engine)
 
         // Assert: the new engine does not list the blob, and the other one can still read it.
-        assert !engine.has_blob(digest)
-        let .Some(path) = other.locate_blob(digest, digest.size) else { assert false; return }
+        assert !has_blob(engine, digest)
+        let .Some(path) = other.locate_blob(digest, digest.size)? else { assert false; return }
         assert std.sys.Fs.read(path)? == b"blob"
     }
 }
 
 test "Engine.flush_afterHitsAndMisses_countsThem" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: one blob stored twice, one hit and one miss of each type.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -148,17 +174,18 @@ test "Engine.flush_afterHitsAndMisses_countsThem" {
         let stored: Digest = upload_blob(engine, b"12345")?
         let _ = upload_blob(engine, b"12345")?
         engine.put_action_result(stored, b"result")
-        let _ = engine.get_action_result(stored)
-        let _ = engine.get_action_result(digest_of(b"unknown"))
-        let _ = engine.locate_blob(stored, stored.size)
-        let _ = engine.locate_blob(digest_of(b"unknown"), 7)
+        let _ = engine.get_action_result(stored)?
+        let _ = engine.get_action_result(digest_of(b"unknown"))?
+        let _ = engine.locate_blob(stored, stored.size)?
+        let _ = engine.locate_blob(digest_of(b"unknown"), 7)?
 
         // Act: end the run.
-        let summary: RunSummary = engine.flush()
+        let summary: RunSummary = engine.flush()?
 
         // Assert: each event is counted once.
         assert summary == RunSummary {
-            action_hits: 1, action_misses: 1, blob_hits: 1, blob_misses: 1, blobs_stored: 1, bytes_read: 5, bytes_stored: 5,
+            action_hits: 1, action_misses: 1, disk_hits: 1, blob_misses: 1, blobs_stored: 1, bytes_served: 5,
+            flush_ms: summary.flush_ms, peak_rss_bytes: summary.peak_rss_bytes,
         }
     }
 }

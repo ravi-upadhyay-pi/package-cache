@@ -1,0 +1,214 @@
+/// Tests for the grouping of blobs into chunks and packs.
+namespace package_cache
+
+/// Makes a blob whose hash is `name`, because the plan only compares hashes.
+priv fn planned(name: str, size: u64, package_dir: str, action_id: u64) -> PlannedBlob {
+    PlannedBlob { digest: Digest { hash: name.clone(), size }, origin: BlobOrigin { package_dir: package_dir.clone(), action_id } }
+}
+
+priv fn chunk_names(chunks: [Vec<Digest>]) -> Vec<str> {
+    let names: Vec<str> = []
+    for chunk in chunks {
+        let hashes: Vec<str> = [blob.hash.clone() for blob in chunk]
+        names.push(std.text.join(hashes, " "))
+    }
+    names
+}
+
+/// Draws up to forty blobs of a few packages and actions, with sizes around the limits of a chunk.
+priv fn random_blobs(mut tape: std.Tape) -> Vec<PlannedBlob> {
+    let sizes: Vec<u64> = [1, 700, CHUNK_SIZE_THRESHOLD / 3, CHUNK_SIZE_THRESHOLD / 2, CHUNK_SIZE_THRESHOLD - 1, CHUNK_SIZE_THRESHOLD, 3 * CHUNK_SIZE_THRESHOLD]
+    let blobs: Vec<PlannedBlob> = []
+    for i in 0..tape.uint_span(0, 40) {
+        let package_dir: str = "package-${tape.pick(3)}"
+        blobs.push(planned("${tape.uint_span(100, 999)}-${i}", sizes[tape.pick(sizes.len())], package_dir, tape.pick(5)))
+    }
+    blobs
+}
+
+priv fn shuffled(blobs: [PlannedBlob], mut tape: std.Tape) -> Vec<PlannedBlob> {
+    let result: Vec<PlannedBlob> = blobs.to_vec()
+    for position in 0..result.len() {
+        let other: u64 = tape.pick(position + 1)
+        let blob: PlannedBlob = result[position].clone()
+        result[position] = result[other].clone()
+        result[other] = blob
+    }
+    result
+}
+
+/// Whether `chunks` hold every blob exactly once, and large blobs alone.
+priv fn holds_each_blob_once(chunks: [Vec<Digest>], blobs: [PlannedBlob]) -> bool {
+    let remaining: Map<str, u64> = Map.new()
+    for blob in blobs {
+        remaining.insert(blob.digest.hash.clone(), blob.digest.size)
+    }
+    for chunk in chunks {
+        let total: u64 = 0
+        for blob in chunk {
+            if remaining.remove(blob.hash) != .Some(blob.size) { return false }
+            total += blob.size
+        }
+        if chunk.is_empty() || (chunk.len() > 1 && total >= CHUNK_SIZE_THRESHOLD) { return false }
+    }
+    remaining.is_empty()
+}
+
+/// Whether the index finds the blobs of each chunk directly after one another, from the chunk's start to its end.
+priv fn has_no_gaps(chunks: [Vec<Digest>]) -> bool {
+    let draft: PackDraft = PackDraft {}
+    for chunk in chunks {
+        draft.append(b"compressed", chunk.clone())
+    }
+    let index: Index = Index {}
+    index.add_pack(gha_store.PackId { value: "pack" }, draft, Map.new())
+    for chunk_id in index.chunks.keys() {
+        let .Some(chunk) = index.chunks.lookup(chunk_id) else { return false }
+        let end: u64 = 0
+        for hash in chunk.blob_hashes {
+            let .Some(entry) = index.blobs.lookup(hash) else { return false }
+            if entry.chunk_id != chunk_id || entry.offset_in_chunk != end { return false }
+            end += entry.length
+        }
+        if end != chunk.uncompressed_len { return false }
+    }
+    index.chunks.len() == chunks.len()
+}
+
+test "planChunks_noBlobs_returnsNoChunks" {
+    // Act: plan nothing.
+    let chunks: Vec<Vec<Digest>> = plan_chunks([])
+
+    // Assert: there is no chunk.
+    assert chunks.is_empty()
+}
+
+test "planChunks_interleavedPackages_groupsByPackageActionAndSize" {
+    // Arrange: small blobs of two packages in mixed order.
+    let blobs: Vec<PlannedBlob> = [planned("b1", 5, "b", 3), planned("a2-big", 9, "a", 2), planned("a1", 7, "a", 1), planned("a2-small", 1, "a", 2)]
+
+    // Act: plan them.
+    let chunks: Vec<Vec<Digest>> = plan_chunks(blobs)
+
+    // Assert: they share a chunk, ordered by package, action and size.
+    assert chunk_names(chunks.view_of()) == ["a1 a2-small a2-big b1"]
+}
+
+test "planChunks_largeBlob_getsOwnChunkAfterSmallOnes" {
+    // Arrange: a blob at the threshold between small ones of the same action, and one just below it.
+    let blobs: Vec<PlannedBlob> = [
+        planned("large", CHUNK_SIZE_THRESHOLD, "a", 1), planned("small", 1, "a", 1), planned("other", 1, "b", 2), planned("almost", CHUNK_SIZE_THRESHOLD - 1, "c", 3),
+    ]
+
+    // Act: plan them.
+    let chunks: Vec<Vec<Digest>> = plan_chunks(blobs)
+
+    // Assert: the large blob is alone and does not separate the small ones.
+    assert chunk_names(chunks.view_of()) == ["small other", "almost", "large"]
+}
+
+test "planChunks_actionThatNoLongerFits_startsNewChunk" {
+    // Arrange: an action that fills most of a chunk, and one with two blobs of which only the first would still fit.
+    let megabyte: u64 = 1024 * 1024
+    let blobs: Vec<PlannedBlob> = [planned("a", megabyte + 1, "a", 1), planned("b-first", megabyte / 2, "b", 2), planned("b-second", megabyte / 2, "b", 2)]
+
+    // Act: plan them.
+    let chunks: Vec<Vec<Digest>> = plan_chunks(blobs)
+
+    // Assert: the second action stays together.
+    assert chunk_names(chunks.view_of()) == ["a", "b-first b-second"]
+}
+
+test "planChunks_actionAboveThreshold_isSplitBelowThreshold" {
+    // Arrange: one action with four small blobs that do not fit into one chunk.
+    let blobs: Vec<PlannedBlob> = [planned("blob-${i}", CHUNK_SIZE_THRESHOLD / 3, "a", 1) for i in 0..4]
+
+    // Act: plan them.
+    let chunks: Vec<Vec<Digest>> = plan_chunks(blobs)
+
+    // Assert: chunks are filled one after another.
+    assert chunk_names(chunks.view_of()) == ["blob-0 blob-1 blob-2", "blob-3"]
+}
+
+test "planChunks_randomBlobs_storesEachOnceWithoutGaps" {
+    // Arrange: counters that show whether both sizes occurred.
+    let small_count: u64 = 0
+    let large_count: u64 = 0
+
+    // Act: plan random blobs.
+    verify.property(name: "plan_conservation", seed: 7, trials: 200) { mut tape =>
+        let blobs: Vec<PlannedBlob> = random_blobs(mut tape)
+        for blob in blobs {
+            if blob.digest.size >= CHUNK_SIZE_THRESHOLD { large_count += 1 } else { small_count += 1 }
+        }
+        let chunks: Vec<Vec<Digest>> = plan_chunks(blobs.clone())
+        holds_each_blob_once(chunks.view_of(), blobs.view_of()) && has_no_gaps(chunks.view_of())
+    }
+
+    // Assert: the property was tested with small and large blobs.
+    assert small_count > 0 && large_count > 0
+}
+
+test "planChunks_shuffledBlobs_returnsSamePlan" {
+    // Arrange: a counter that shows whether shuffling changed anything.
+    let reordered_count: u64 = 0
+
+    // Act: plan random blobs in two orders.
+    verify.property(name: "plan_order_invariance", seed: 11, trials: 200) { mut tape =>
+        let blobs: Vec<PlannedBlob> = random_blobs(mut tape)
+        let other_order: Vec<PlannedBlob> = shuffled(blobs.view_of(), mut tape)
+        if other_order != blobs { reordered_count += 1 }
+        plan_chunks(blobs.clone()) == plan_chunks(other_order)
+    }
+
+    // Assert: the orders really differed.
+    assert reordered_count > 0
+}
+
+test "decompressChunk_compressedBytes_returnsOriginal" {
+    // Arrange: bytes that compress well.
+    let bytes: Vec<u8> = patterned_bytes(100_000)
+
+    // Act: compress and decompress them.
+    let compressed: Vec<u8> = compress_chunk(bytes.view_of())
+    let restored: Vec<u8> = decompress_chunk(compressed.view_of(), bytes.len())?
+
+    // Assert: they are smaller in between and the same afterwards.
+    assert compressed.len() < bytes.len()
+    assert restored == bytes
+}
+
+test "decompressChunk_damagedOrWrongSize_fails" {
+    // Arrange: a chunk of ten bytes.
+    let compressed: Vec<u8> = compress_chunk(b"0123456789")
+
+    // Act and assert: neither other sizes nor other bytes are accepted.
+    assert (try decompress_chunk(compressed.view_of(), 9)) is .Err(CorruptChunk {})
+    assert (try decompress_chunk(compressed.view_of(), 11)) is .Err(CorruptChunk {})
+    assert (try decompress_chunk(b"not zstd", 10)) is .Err(CorruptChunk {})
+}
+
+test "PackDraft.append_twoChunks_recordsTheirPlaces" {
+    // Arrange: an empty pack.
+    let draft: PackDraft = PackDraft {}
+
+    // Act: append two chunks.
+    draft.append(b"first", [Digest { hash: "a", size: 10 }, Digest { hash: "b", size: 20 }])
+    draft.append(b"second", [Digest { hash: "c", size: 7 }])
+
+    // Assert: they follow each other.
+    assert draft.bytes == b"firstsecond"
+    assert draft.chunks[0].offset == 0 && draft.chunks[0].length == 5 && draft.chunks[0].uncompressed_len == 30
+    assert draft.chunks[1].offset == 5 && draft.chunks[1].length == 6 && draft.chunks[1].uncompressed_len == 7
+}
+
+test "PackDraft.hasRoomFor_limitReached_onlyAcceptsFirstChunk" {
+    // Arrange: an empty pack, and one that is ten bytes below the limit.
+    let empty: PackDraft = PackDraft {}
+    let almost_full: PackDraft = PackDraft { bytes: Vec.filled(PACK_SIZE_THRESHOLD - 10, 0u8) }
+
+    // Act and assert: the limit is exact, but a single chunk may exceed it.
+    assert empty.has_room_for(PACK_SIZE_THRESHOLD + 1)
+    assert almost_full.has_room_for(10)
+    assert !almost_full.has_room_for(11)
+}

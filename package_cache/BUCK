@@ -2,6 +2,9 @@ load("@rules_blood//buck2:defs.bzl", "blood_binary", "blood_library", "blood_lin
 
 _SRCS = [
     "types.blood",
+    "index.blood",
+    "chunk_plan.blood",
+    "action_outputs.blood",
     "engine.blood",
     "grpc_server.blood",
     "reapi_service.blood",
@@ -22,13 +25,18 @@ _GRANTS = [
 ] + _HTTP_GRANTS
 
 _DEPS = [
+    ":gha_store",
     "//proto:schemas_blood_proto",
+    "@rules_blood//pkgs:bsqlite",
     "@rules_blood//pkgs:grpc",
     "@rules_blood//pkgs:http",
     "@rules_blood//pkgs:proto",
 ]
 
 _GHA_STORE_DEPS = ["@rules_blood//pkgs:http"]
+
+# Only tests may use the verification library.
+_TEST_DEPS = _DEPS + ["@rules_blood//pkgs:verify"]
 
 blood_library(
     name = "gha_store",
@@ -105,12 +113,13 @@ blood_lint_fix(
         package_name = "package_cache",
         srcs = _SRCS + [
             "main.blood",
+            "fake_gha_tests.blood",
             "test_support_tests.blood",
             "{}_tests.blood".format(name),
         ],
         caps = _CAPS,
         grants = _GRANTS,
-        deps = _DEPS,
+        deps = _TEST_DEPS,
     )
-    for name in ["engine", "grpc_server", "reapi_service", "types"]
+    for name in ["action_outputs", "chunk_plan", "engine", "engine_remote", "grpc_server", "index", "main", "reapi_service", "types"]
 ]

@@ -1,0 +1,100 @@
+/// Finds the blobs that an action result refers to, and the package that each belongs to.
+namespace package_cache
+
+/// Package of blobs whose path does not tell.
+pub const UNKNOWN_PACKAGE_DIR: str = "_misc"
+
+priv const OUTPUT_ROOT: str = "buck-out"
+
+@derive(std.Eq, std.Show)
+pub struct OutputBlob {
+    pub digest: Digest
+    pub package_dir: str
+}
+
+/// An action result or a `Tree` cannot be read, so its blobs are not known.
+@derive(Copy, std.Eq, std.Show)
+pub struct UnreadableOutputs {}
+
+/// Returns the digests of the `Tree` blobs that describe the output directories of an action.
+pub fn tree_digests(action_result: [u8]) -> Vec<Digest> fails { UnreadableOutputs } {
+    let digests: Vec<Digest> = []
+    for directory in decode_action_result(action_result)?.output_directories {
+        digests.push(output_digest(directory.tree_digest)?)
+    }
+    digests
+}
+
+/// Returns every blob that an action result refers to, directly or through `trees`, which holds each of
+/// [[tree_digests]] by its hash.
+pub fn output_blobs(action_result: [u8], trees: Map<str, Vec<u8>>) -> Vec<OutputBlob> fails { UnreadableOutputs } {
+    let decoded: build.bazel.remote.execution.v2.ActionResult = decode_action_result(action_result)?
+    let blobs: Vec<OutputBlob> = []
+    for file in decoded.output_files {
+        blobs.push(OutputBlob { digest: output_digest(file.digest)?, package_dir: package_dir_from_path(file.path) })
+    }
+    for directory in decoded.output_directories {
+        let package_dir: str = package_dir_from_path(directory.path)
+        let tree_digest: Digest = output_digest(directory.tree_digest)?
+        let tree: Vec<u8> = trees.lookup(tree_digest.hash) ?? fail UnreadableOutputs {}
+        for digest in tree_file_digests(tree.view_of())? {
+            blobs.push(OutputBlob { digest: digest.clone(), package_dir: package_dir.clone() })
+        }
+        blobs.push(OutputBlob { digest: tree_digest, package_dir })
+    }
+    let main_package_dir: str = if blobs.is_empty() { UNKNOWN_PACKAGE_DIR } else { blobs[0].package_dir.clone() }
+    for log in [decoded.stdout_digest, decoded.stderr_digest] {
+        if log.is_some() {
+            blobs.push(OutputBlob { digest: output_digest(log)?, package_dir: main_package_dir.clone() })
+        }
+    }
+    blobs
+}
+
+/// Returns the directory of the package that a Buck2 output path belongs to. Such a path is
+/// `buck-out/<isolation>/<gen or art>/<cell>/[<configuration>/]<package>/__<target>__/<file>`.
+pub fn package_dir_from_path(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() < 6 || parts[0] != OUTPUT_ROOT {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    let start: u64 = if is_configuration_hash(parts[4]) { 5 } else { 4 }
+    let end: u64 = start
+    while end + 1 < parts.len() && !(parts[end].starts_with("__") && parts[end].ends_with("__")) {
+        end += 1
+    }
+    if end == start { UNKNOWN_PACKAGE_DIR } else { std.text.join(parts.slice(start, end), "/") }
+}
+
+priv fn is_configuration_hash(part: str) -> bool {
+    part.len() == 16 && std.enc.is_lower_hex(part)
+}
+
+priv fn tree_file_digests(tree: [u8]) -> Vec<Digest> fails { UnreadableOutputs } {
+    let decoded: build.bazel.remote.execution.v2.Tree =
+        build.bazel.remote.execution.v2.Tree.decode(tree, stored_message_options()) catch { _ => fail UnreadableOutputs {} }
+    let digests: Vec<Digest> = []
+    for file in (decoded.root ?? fail UnreadableOutputs {}).files {
+        digests.push(output_digest(file.digest)?)
+    }
+    for directory in decoded.children {
+        for file in directory.files {
+            digests.push(output_digest(file.digest)?)
+        }
+    }
+    digests
+}
+
+priv fn decode_action_result(action_result: [u8]) -> build.bazel.remote.execution.v2.ActionResult fails { UnreadableOutputs } {
+    build.bazel.remote.execution.v2.ActionResult.decode(action_result, stored_message_options()) catch { _ => fail UnreadableOutputs {} }
+}
+
+priv fn output_digest(digest: Option<build.bazel.remote.execution.v2.Digest>) -> Digest fails { UnreadableOutputs } {
+    let .Some(received) = digest else { fail UnreadableOutputs {} }
+    Digest.parse(received.hash, received.size_bytes) catch { InvalidDigest {} => fail UnreadableOutputs {} }
+}
+
+/// A `Tree` can be larger than a request, because clients may stream it.
+priv fn stored_message_options() -> proto.Options {
+    proto.Options { max_message_bytes: 256 * 1024 * 1024 }
+}

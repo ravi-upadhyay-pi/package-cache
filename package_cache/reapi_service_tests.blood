@@ -4,7 +4,7 @@ namespace package_cache
 test "getCapabilities_describesCacheOnlyServer" {
     // Act: ask for the capabilities.
     let reply: build.bazel.remote.execution.v2.ServerCapabilities =
-        build.bazel.remote.execution.v2.ServerCapabilities.decode(get_capabilities().view_of(), proto.Options.standard())?
+        build.bazel.remote.execution.v2.ServerCapabilities.decode(get_capabilities(true).view_of(), proto.Options.standard())?
 
     // Assert: SHA-256 caching with small batches, and no execution.
     assert reply.execution_capabilities.is_none()
@@ -16,7 +16,7 @@ test "getCapabilities_describesCacheOnlyServer" {
 }
 
 test "updateActionResult_thenGet_returnsSameResult" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a result with an exit code.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -41,7 +41,7 @@ test "updateActionResult_thenGet_returnsSameResult" {
 }
 
 test "getActionResult_unknownAction_failsNotFound" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: an empty cache.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -61,7 +61,7 @@ test "getActionResult_unknownAction_failsNotFound" {
 }
 
 test "findMissingBlobs_mixedDigests_returnsOnlyUnknownOnes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a stored blob, the empty blob and an unknown one.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -85,7 +85,7 @@ test "findMissingBlobs_mixedDigests_returnsOnlyUnknownOnes" {
 }
 
 test "batchUpdateBlobs_oneWrongDigest_storesTheOther" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a correct item and one whose bytes do not match its digest.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -108,13 +108,13 @@ test "batchUpdateBlobs_oneWrongDigest_storesTheOther" {
             build.bazel.remote.execution.v2.BatchUpdateBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
         assert (responses[0].status ?? google.rpc.Status {}).code == 0
         assert (responses[1].status ?? google.rpc.Status {}).code == grpc.Code.InvalidArgument.to_u8().to_i32()
-        assert engine.has_blob(good)
-        assert !engine.has_blob(bad)
+        assert has_blob(engine, good)
+        assert !has_blob(engine, bad)
     }
 }
 
 test "batchReadBlobs_oneMissing_returnsDataAndItemStatus" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a stored blob, the empty blob and an unknown one.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -169,4 +169,52 @@ test "readRange_offsetAndLimit_staysInsideBlob" {
     assert (try read_range(10, 11, 0)).is_err()
     assert (try read_range(10, -1, 0)).is_err()
     assert (try read_range(10, 0, -1)).is_err()
+}
+
+test "getActionResult_storeUnavailable_failsUnavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved action whose pack lookup fails with 503.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.GetActionResultRequest.encode(
+                build.bazel.remote.execution.v2.GetActionResultRequest { action_digest: .Some(to_proto(built.file_action)) },
+            )
+
+            // Act: ask for the action result.
+            let reply: Result<Vec<u8>, grpc.Status> = try get_action_result(second, request.view_of())
+
+            // Assert: transient failures are reported as UNAVAILABLE, never NOT_FOUND.
+            let .Err(status) = reply else { assert false; return }
+            assert status.code is .Unavailable
+        })
+    }
+}
+
+test "findMissingBlobs_storeUnavailable_failsUnavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved blob whose pack lookup fails with 503.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.FindMissingBlobsRequest.encode(
+                build.bazel.remote.execution.v2.FindMissingBlobsRequest { blob_digests: [to_proto(built.blobs[0])] },
+            )
+
+            // Act: ask which blobs are missing.
+            let reply: Result<Vec<u8>, grpc.Status> = try find_missing_blobs(second, request.view_of())
+
+            // Assert: transient failures are reported as UNAVAILABLE.
+            let .Err(status) = reply else { assert false; return }
+            assert status.code is .Unavailable
+        })
+    }
 }

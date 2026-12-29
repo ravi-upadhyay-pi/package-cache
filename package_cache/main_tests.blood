@@ -1,0 +1,41 @@
+/// Tests for the settings that the server reads from its environment.
+namespace package_cache
+
+test "readRunId_runAndAttempt_joinsThem" {
+    provide { std.sys.Env.Test } {
+        // Arrange: the second attempt of a run.
+        std.sys.Env.Test.set("GITHUB_RUN_ID", "42")
+        std.sys.Env.Test.set("GITHUB_RUN_ATTEMPT", "2")
+
+        // Act: read the id.
+        let run_id: str = read_run_id(true)?
+
+        // Assert: it differs from that of the first attempt.
+        assert run_id == "42-2"
+    }
+}
+
+test "readRunId_noAttempt_returnsRun" {
+    provide { std.sys.Env.Test } {
+        // Arrange: a run without an attempt.
+        std.sys.Env.Test.set("GITHUB_RUN_ID", "42")
+
+        // Act: read the id.
+        let run_id: str = read_run_id(true)?
+
+        // Assert: it is the id of the run.
+        assert run_id == "42"
+    }
+}
+
+test "readRunId_noRun_failsOnlyIfWritable" {
+    provide { std.sys.Env.Test } {
+        // Act: read the id outside of a workflow, for a job that saves and for one that only reads.
+        let writable: Result<str, StartError> = try read_run_id(true)
+        let read_only: Result<str, StartError> = try read_run_id(false)
+
+        // Assert: only the job that saves needs it.
+        assert writable is .Err(_)
+        assert read_only is .Ok("")
+    }
+}

@@ -87,7 +87,7 @@ All GitHub Actions Cache v2 and Azure Blob HTTP logic lives in `gha_store.blood`
 
 1. `load_index() -> Result<Option<Vec<u8>>, StoreError>` — fetches the newest saved `index` via `restore_keys` prefix lookup. Returns `Ok(None)` when absent; `Err(Unavailable)` on transient failure.
 2. `save_index(bytes)` — uploads a new `index` under `<prefix>-index-<run_id>-<hash>` to satisfy key immutability.
-3. `find_missing_packs(ids: [PackId]) -> Result<Set<PackId>, StoreError>` — resolves each `PackId` with bounded concurrency (pre-warming the signed-URL cache) and returns those whose lookup returned `404`.
+3. `find_missing_packs(ids: [PackId]) -> Result<Set<PackId>, StoreError>` — resolves each uncached, distinct `PackId` (reusing the signed-URL cache, single-flight lookups, and a global concurrency limit of 8) and returns those whose lookup returned `404`.
 4. `put_pack(pack_id, bytes)` — uploads one immutable `pack`. Uses one HTTP `PUT` (`Put Blob`) for $\le 32\text{ MiB}$; splits $> 32\text{ MiB}$ payloads over the wire into $16\text{ MiB}$ Azure blocks (`Put Block` + `Put Block List`).
 5. `get_range(pack_id, offset, length) -> Result<Option<Vec<u8>>, StoreError>` — fetches bytes `[offset, offset + length)` via HTTP `Range:`. Internally caches each `pack`'s signed URL ($\le 1$ metadata call per `pack` per job), deduplicates concurrent URL lookups, refreshes expired `403` URLs, strips SAS query strings from error logs, and returns `Ok(None)` on `404`.
 
@@ -122,26 +122,32 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 **Problem:** Resolve `action_hash` and `blob_hash`, persist writes at job end, guarantee no `action_result` points to an evicted `pack`, and bound `index` growth.
 
 **Solution:**
-- **`index`**: one `zstd`-compressed SQLite database loaded once at startup via `load_index()` ($\sim 2\text{–}3\text{ MiB}$ for $2.6\text{k}$ `action`s and $32\text{k}$ `blob`s), written fresh on every **`flush`** (zero dead SQLite pages):
-  - `ac(action_hash -> bytes, pack_ids, last_used_unix)` — inline `action_result` bytes plus the set of `PackId`s holding its referenced `blob`s; loaded into memory ($0$ network calls on `GetActionResult`).
-  - `packs(pack_id -> size_bytes, last_used_unix)` — active `pack`s.
-  - `chunks(chunk_id -> pack_id, offset, length, uncompressed_len)` — compressed byte slice of each `chunk` inside its `pack`.
-  - `cas(blob_hash -> chunk_id, offset_in_chunk, length)` — byte slice of each `blob` inside its `chunk`.
-- **Startup eviction validation (before binding the port):**
-  - Call `find_missing_packs` on all `pack_id`s in `packs`.
-  - Delete every missing `pack_id` from `packs`, `chunks`, and `cas`, **and** delete every `ac` row whose `pack_ids` intersects the missing set.
+- **`index`**: one `zstd`-compressed SQLite database loaded once at startup via `load_index()` ($\sim 2\text{–}3\text{ MiB}$ for $2.6\text{k}$ `action`s and $32\text{k}$ `blob`s), written fresh when a **`flush`** publishes (zero dead SQLite pages):
+  - `meta(key -> value)` — stores `saved_day` (UTC day `unix / 86400` of the last published snapshot) to gate usage-only index uploads globally to at most once per cache per UTC day. The 7-day TTL therefore tracks **persisted observations**, not every access: later same-day hits can be discarded every day indefinitely unless a structural change publishes an index.
+  - `ac(action_id, action_hash -> data, last_used_unix)` — inline `action_result` bytes; loaded into memory ($0$ network calls on `GetActionResult`).
+  - `action_blobs(action_id, blob_id)` (`WITHOUT ROWID`) — exact integer foreign-key edges from each `action_result` to every non-empty `blob` it needs (files, `Tree` itself, nested `Tree` files, `stdout`, and `stderr`). Required `pack_id`s are derived in memory via `cas.chunk_id -> chunks.pack_id`.
+  - `packs(pack_id -> size_bytes)` — active `pack`s (no pack TTL; pack liveness comes strictly from `action_blobs` reachability).
+  - `chunks(chunk_id -> pack_id, offset, length, uncompressed_len)` — compressed byte slice and original uncompressed size of each `chunk` inside its `pack`. Preserving original `uncompressed_len` keeps holes in mixed `chunk`s valid across reloads and exposes dead bytes without extra columns.
+  - `cas(blob_id, blob_hash -> chunk_id, offset_in_chunk, length, package_dir)` — byte slice of each `blob` inside its `chunk`, plus its minimal `package_dir` placement hint so maintenance never needs remote `Tree` reads.
+- **On-demand eviction validation (instead of validating the whole `index` at startup):**
+  - Startup only downloads and decodes the `index` before binding the port.
+  - Before `GetActionResult` returns a hit from the `index`, it derives that result's `pack_id`s from `action_blobs` in memory and validates only those `pack_id`s via `find_missing_packs`, outside all locks. Missing packs are evicted along with every `ac` row that references a removed `blob`; transient errors return `UNAVAILABLE`.
+  - Same-run `action_result`s in memory are validated against their referenced blobs (expanding `Tree` blobs when needed) and their candidate remote `pack_ids`, so a newly recorded result relying on missing or evicted data is never served.
+  - `FindMissingBlobs` batches only the distinct remote `pack_ids` needed for the requested non-local digests, validates them through the same helper, and evicts missing packs so Buck2 re-uploads them.
 - **RPC paths:**
-  - `GetActionResult(h)`: lookup in `ac`. On hit, set `ac.last_used_unix = now` **and** refresh `packs.last_used_unix = now` for every `pack_id` in `ac.pack_ids` (keeping `ac` and `pack` clocks synchronized under lazy Buck2 downloads). On miss, return `NOT_FOUND`.
+  - `GetActionResult(h)`: check new in-memory results and `ac`, validating derived required packs on demand (outside locks). On hit, set `ac.last_used_unix = now`. On miss, return `NOT_FOUND`; on transient lookup failure, return `UNAVAILABLE`.
   - `UpdateActionResult(h, bytes)`: upsert into in-memory `ac` with `last_used_unix = now`.
-  - `FindMissingBlobs([h₁..hₖ])`: check empty `blob`, **`staging/`** (newly written `blob`s), `blobs/`, and `cas` in memory ($0$ network calls).
-  - `BatchReadBlobs` / `ByteStream.Read`: check empty `blob`, `staging/`, and `blobs/`; on miss, look up `cas` $\to$ `chunks`, call `get_range` (updating `packs.last_used_unix`), decompress into `blobs/`, return bytes.
+  - `FindMissingBlobs([h₁..hₖ])`: skip empty `blob`s, `staging/`, and fetched `blobs/`; validate distinct candidate remote `pack_ids` via `find_missing_packs` (evicting missing packs) before answering from the in-memory `index`.
+  - `BatchReadBlobs` / `ByteStream.Read`: check empty `blob`, `staging/`, and `blobs/`; on miss, look up `cas` $\to$ `chunks`, call `get_range`, decompress into `blobs/` (skipping holes left by pruned `blob`s), return bytes.
   - `BatchUpdateBlobs` / `ByteStream.Write`: verify SHA-256 and write raw bytes to `staging/`. **Read-only runs still store writes in `staging/`** (and `ac` in memory) so a build $\to$ clean $\to$ rebuild within one job stays consistent; read-only mode gates **only** `flush` (and CI may disable `default_allow_cache_upload` on PRs to avoid unnecessary uploads).
   - **`flush` (`Admin.Flush`):** refuse new RPCs and wait for in-flight RPCs. When writable (and `index` loaded cleanly):
-    1. Group staged `blob`s into `chunk`s and `pack`s, upload each via `put_pack`, and insert `packs`, `chunks`, `cas` rows.
-    2. For each new `action_result`, decode its referenced `blob_hash`es (Stage 4's parser) and compute `pack_ids`. Skip any `action_result` if any referenced non-empty `blob_hash` is absent from `cas`.
-    3. Prune `index`: delete any `ac` row with `now - last_used_unix > 7 days`, then if total `ac` bytes still exceed $32\text{ MiB}$ uncompressed, evict lowest `last_used_unix` `ac` rows until $\le 32\text{ MiB}$. Delete any `pack` (with its `chunks`, `cas`, and any referencing `ac` rows) with `now - last_used_unix > 7 days`.
-    4. Write fresh `index` and upload via `save_index`.
-- **Run summary:** Returned by `Admin.Flush` and printed once: `ac` hits/misses, `cas` disk/network hits/misses, metadata API calls, `Range:` calls, active `pack` count, bytes downloaded/uploaded, `pack`s uploaded, and `flush` duration.
+    1. Decode each new `action_result` and any referenced `Tree` `blob`s.
+    2. Validate only the remote `pack_id`s relied upon by persistable new `action_result`s (every output empty, staged, or indexed — never fetched-only after eviction), skipping known incomplete actions and unreferenced orphans so a good staged copy is uploaded instead of discarded.
+    3. Group remaining staged `blob`s referenced by persistable new `action_result`s into `chunk`s and `pack`s, upload each via `put_pack`, and insert `packs`, `chunks`, `cas` (with `package_dir`) rows.
+    4. For each new `action_result`, resolve its non-empty `blob_hash`es from its already-decoded outputs. Skip any `action_result` if any referenced non-empty `blob_hash` is absent from `cas`.
+    5. Prune `index` (always eligible on writable runs, independently of the daily usage gate): delete any `ac` row with `now - last_used_unix > 7 days`, then if total `ac` bytes still exceed $32\text{ MiB}$ uncompressed, evict lowest `last_used_unix` `ac` rows until $\le 32\text{ MiB}$. Perform exact reachability GC from surviving `action_blobs`: drop unreferenced `cas` rows (leaving holes in mixed `chunk`s while keeping `chunks.uncompressed_len`), drop wholly dead `chunk`s, and drop empty `pack`s. Dead bytes in dropped `chunk`s (`size_bytes - sum(surviving chunk.length)`) and holes in mixed `chunk`s (scaled from `live_uncomp / uncompressed_len`) remain visible after reload.
+    6. Write fresh `index` with dense sorted `action_id`/`blob_id` values and upload via `save_index` only if the `index` changed structurally or usage was refreshed on a newer UTC day than `meta.saved_day`.
+- **Run summary:** Returned by `Admin.Flush` and printed once: `ac` hits/misses/not saved, `cas` disk/network hits/misses/stored, active/uploaded/evicted `pack` count, metadata API calls, `Range:` calls, bytes served/downloaded/uploaded (`bytes_uploaded` counts finalized uploads only), compressed `index` bytes loaded/saved, demand `chunk` utilization (unique full uncompressed `blob`s touched from demand-unpacked `chunk`s divided by bytes unpacked for demand reads; internal `Tree` and `flush` reads are excluded), cumulative validation wait time across calls (accumulated in nanoseconds, converted once at `flush`), startup/`flush` durations, and peak RSS (`std.perf.peak_rss_bytes()` when available).
 
 ---
 
@@ -149,7 +155,7 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 
 **Problem:** Concurrent RPCs requesting `blob`s in the same `chunk` miss `blobs/` simultaneously and issue duplicate `get_range` calls.
 
-**Solution:** Maintain `in_flight_chunks` keyed by `ChunkId`. The first request calls `get_range` and unpacks all `blob`s of the `chunk` into `blobs/`; concurrent requests for the same `ChunkId` block on a condition variable, then read from `blobs/`.
+**Solution:** Maintain `in_flight_chunks` keyed by `ChunkId`. The first request calls `get_range` and unpacks all `blob`s of the `chunk` into `blobs/`; concurrent requests for the same `ChunkId` wait until that download has finished, then read from `blobs/`.
 
 ---
 
@@ -158,7 +164,7 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 **Problem:** Without an ordering rule, `flush` packs `blob`s in the order writes arrived. Parallel builds interleave writes from unrelated targets, placing unrelated `blob`s into one `chunk` (lowering utilization) and splitting one target's `blob`s across multiple `chunk`s (more `Range:` calls). `cas` requests carry only `blob_hash`, giving no grouping signal on their own.
 
 **Solution:**
-- **Hash $\to$ path recovery (at `flush`):** Decode each new `action_result` and each referenced `Tree` `blob` using `bproto`-generated decoders (`ActionResult.decode`, `Tree.decode`) — reusing the same decode pass that computes `ac.pack_ids` — to map each `blob_hash` $\to$ `(package_dir, action_id)`:
+- **Hash $\to$ path recovery (at `flush`):** Decode each new `action_result` and each referenced `Tree` `blob` using `bproto`-generated decoders (`ActionResult.decode`, `Tree.decode`) — reusing the same decode pass that resolves `action_blobs` — to map each `blob_hash` $\to$ `(package_dir, action_id)`:
   - `package_dir` is the Buck2 package directory stripped from `path` (e.g. `buck-out/v2/gen/root/.../crates/graph/libgraph.rlib` $\to$ `crates/graph`).
   - Every file `blob_hash` in `Tree.root.files` and `Tree.children[*].files`, plus `tree_blob_hash` itself, inherits its directory entry's `(package_dir, action_id)`.
   - `stdout_digest` and `stderr_digest` inherit the `action`'s primary `package_dir`.
@@ -200,11 +206,13 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 |---|---|
 | `load_index` returns `Ok(None)` (cold repo) or corrupt SQLite/zstd | Start with empty `index`; allow `save_index` on `flush`. |
 | `load_index` returns `Err(Unavailable)` (transient outage) | Start with empty `index`; **disable `save_index`** on `flush` so a healthy remote `index` is never overwritten. |
-| `pack` evicted (`404`) before startup | `find_missing_packs` removes the `pack` and every `ac` row referencing it before the port binds; Buck2 rebuilds cleanly. |
-| `pack` evicted (`404`) mid-build (after startup check) | Rare race if a concurrent job exhausts the $10\text{ GiB}$ quota mid-build. Drop the `pack` locally and return `NOT_FOUND`; Buck2 may abort if it already accepted the `ac` hit. |
+| `pack` evicted (`404`) before first lookup | `GetActionResult` and `FindMissingBlobs` validate only the needed `pack_id`s on demand, remove missing `pack`s and referencing `ac` rows, and let Buck2 rebuild or re-upload cleanly. |
+| `pack` evicted (`404`) after validation | Rare race if a concurrent job exhausts the $10\text{ GiB}$ quota mid-build. Drop the `pack` locally and return `NOT_FOUND`; Buck2 may abort if it already accepted the `ac` hit. |
 | Signed Azure URL expires (`403`) | `GhaStore.get_range` refreshes the signed URL once via the metadata API and retries the `Range:` GET. |
 | GitHub metadata API `429` or transient 5xx | `GhaStore` retries with backoff (up to 50s on `429`). Unrecovered failures return gRPC `UNAVAILABLE` (retried by Buck2 up to 5 times). |
 | Daemon crashes or receives `SIGTERM` before `flush` | Previous remote `index` remains intact and uncorrupted; uncommitted `staging/` writes are lost. |
+| `put_pack` finds its key already taken | `PackId` is the SHA-256 of the `pack`, so an existing `pack` has the same bytes and is used. If `find_missing_packs` says that it was reserved but never uploaded, `flush` fails and no `index` refers to it. |
+| `chunk` does not match its hashes or size | Drop the `pack` locally, as if it had been evicted. |
 | Concurrent `main` jobs flush simultaneously | `save_index` is last-writer-wins; the losing job's `pack`s become unreferenced and expire via GitHub's 7-day LRU. Use a workflow `concurrency` group on `main` to avoid wasted flushes. |
 | `Admin.Flush` fails (e.g. upload error) | `package-cache flush` prints the error and exits non-zero; the CI `post` hook emits a warning rather than failing a passing build. |
 
@@ -215,7 +223,7 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 - **Memory ceiling per `pack`:** Each `pack` is currently buffered in memory during `put_pack`, bounding a single `blob` by runner RAM ($\sim 1\text{ GiB}$ safely on $16\text{ GiB}$ runners) rather than GitHub's $10\text{ GiB}$ quota. Streaming `put_pack` directly from disk removes this if ever needed.
 - **Read-only PR runs:** PR runs do not call `save_index`, so only `main` runs refresh `last_used_unix` in the remote `index`. Whether GitHub's own 7-day timer is refreshed by a metadata lookup alone (without downloading bytes) is unverified.
 - **Inline `action_result`s:** All `action_result`s are stored inline in `ac`. Spilling entries $> 16\text{ KiB}$ to `chunk`s is deferred unless `index` grows past $\sim 20\text{–}30\text{ MiB}$.
-- **Startup lookup ceiling:** `find_missing_packs` makes 1 metadata call per live `pack`. Stage 5 `compaction` bounds small `pack`s to $\le 8$, keeping total `pack`s small (typically $\sim 15\text{–}25$); a multi-GiB cache should raise `pack_size_threshold` to stay well below GitHub's $\approx 100$/min limit.
+- **Metadata lookup ceiling:** On-demand validation skips unrequested `pack`s and caches signed URLs, running sequentially per RPC with a global cap of 8 concurrent pack lookups across all RPCs (a single cold batch referencing many distinct uncached `pack`s therefore pays sequential metadata RTTs once before their URLs are cached). Stage 5 `compaction` bounds small `pack`s to $\le 8$, keeping total `pack`s small (typically $\sim 15\text{–}25$); a multi-GiB cache should raise `pack_size_threshold` to stay well below GitHub's $\approx 100$/min limit.
 - **Why not `bazel-remote` in front of an HTTP proxy?** Adds a second binary/daemon, duplicates every `blob` on local disk, and defaults to per-`blob` `/cas.v2` zstd framing.
 - **Why not `pkg/grpc`'s built-in server?** Synchronous non-blocking handlers cannot wait on `get_range` without stalling other calls on the connection, and server streaming is capped at $8\text{ MiB}$.
 - **Why not cross-`chunk` range coalescing inside `BatchReadBlobs`?** Buck2 batches downloads per action, which Stage 4 already co-locates in one `chunk`. Because `chunk`s are stored contiguously by `package_dir`, zero-delay coalescing can be added later if the summary shows frequent adjacent `Range:` calls.

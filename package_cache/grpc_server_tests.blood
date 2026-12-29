@@ -6,7 +6,7 @@ priv const READ_PATH: str = "/google.bytestream.ByteStream/Read"
 priv const CAPABILITIES_PATH: str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
 
 test "serveConnection_uploadLargerThanWindow_storesBlob" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a server and a blob larger than its receive window.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -29,13 +29,13 @@ test "serveConnection_uploadLargerThanWindow_storesBlob" {
 
         // Assert: the size is confirmed and the stored file has the same bytes.
         assert committed == digest.size.to_i64()
-        let .Some(path) = engine.locate_blob(digest, digest.size) else { assert false; return }
+        let .Some(path) = engine.locate_blob(digest, digest.size)? else { assert false; return }
         assert std.sys.Fs.read(path)? == blob
     }
 }
 
 test "serveConnection_downloadLargerThanWindow_returnsBlob" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a server with a blob several times larger than the client's receive window.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -62,7 +62,7 @@ test "serveConnection_downloadLargerThanWindow_returnsBlob" {
 }
 
 test "serveConnection_wrongDigest_failsAndKeepsServing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a server and an upload whose bytes do not match its digest.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -92,7 +92,7 @@ test "serveConnection_wrongDigest_failsAndKeepsServing" {
 }
 
 test "serveConnection_manyUnfinishedUploads_doNotBlockOtherConnections" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a server and 32 connections that each pause in the middle of an upload.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -118,12 +118,12 @@ test "serveConnection_manyUnfinishedUploads_doNotBlockOtherConnections" {
         // Assert: the call was answered and every upload still completed.
         assert paused_reply.is_ok()
         assert finished == 32
-        assert engine.flush().blobs_stored == 1
+        assert engine.flush()?.blobs_stored == 1
     }
 }
 
 test "serveConnection_flush_waitsForUploadAndRefusesNewCalls" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a server with one paused upload.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -162,7 +162,7 @@ test "serveConnection_flush_waitsForUploadAndRefusesNewCalls" {
 }
 
 test "serveConnection_secondFlush_isRefusedAtOnce" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a server that another client is already flushing.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -187,7 +187,7 @@ test "serveConnection_secondFlush_isRefusedAtOnce" {
 }
 
 test "serveConnection_changedResourceName_failsInvalidArgument" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         // Arrange: a server and two parts that name different blobs.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
@@ -213,13 +213,13 @@ test "serveConnection_changedResourceName_failsInvalidArgument" {
 
         // Assert: the upload is refused.
         assert code_of(reply) is .InvalidArgument
-        assert !engine.has_blob(digest)
+        assert !has_blob(engine, digest)
     }
 }
 
 /// Serves `count` connections at the same time, one each, and returns when all have ended.
 priv fn serve_clients(engine: Engine, gate: CallGate, listener: std.os.Fd, count: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0..count {
@@ -231,7 +231,7 @@ priv fn serve_clients(engine: Engine, gate: CallGate, listener: std.os.Fd, count
     }
 }
 
-priv fn serve_client(engine: Engine, gate: CallGate, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn serve_client(engine: Engine, gate: CallGate, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } {
     let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
     let .Some(peer) = move accepted else { return }
     let _ = serve_connection(engine, gate, move peer)

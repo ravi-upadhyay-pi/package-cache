@@ -13,6 +13,14 @@ priv enum Command {
         port: u16,
         @cli.Command(help: "Directory for local copies of blobs")
         work_dir: str,
+        @cli.Command(help: "Keep the cache between runs in this store: gha (GitHub Actions cache)")
+        store: Option<str>,
+        @cli.Command(help: "Start of the names of all entries in the store")
+        key_prefix: Option<str>,
+        @cli.Command(help: "Separates caches that must not share entries, such as those of different platforms")
+        version_salt: Option<str>,
+        @cli.Command(help: "Save new entries in the store when the server is flushed")
+        writable: bool,
     },
     @cli.Command(help: "Save new data, print a summary and stop the server")
     Flush {
@@ -22,10 +30,10 @@ priv enum Command {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         let command: Command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(move usage) }
         let failure: Option<str> = match command {
-            .Serve { port, work_dir } => serve(port, work_dir),
+            .Serve { port, work_dir, store, key_prefix, version_salt, writable } => serve(port, work_dir, StoreOptions { store, key_prefix, version_salt, writable }),
             .Flush { port } => flush_server(port),
         }
         let .Some(reason) = failure else { return 0u8 }
@@ -34,15 +42,28 @@ pub fn main() -> u8 {
     }
 }
 
+/// Which store to use, as given on the command line.
+priv struct StoreOptions {
+    priv store: Option<str>
+    priv key_prefix: Option<str>
+    priv version_salt: Option<str>
+    priv writable: bool
+}
+
+/// Why the server could not start.
+priv struct StartError {
+    priv reason: str
+}
+
 /// Serves until the process ends, or returns why it could not start.
-priv fn serve(port: u16, work_dir: str) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    let engine: Engine = Engine.open(work_dir) catch { error => return .Some("cannot use ${error.path}: ${std.text.show(error.kind)}") }
+priv fn serve(port: u16, work_dir: str, options: StoreOptions) -> Option<str>
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let engine: Engine = open_engine(work_dir, options) catch { error => return .Some(error.reason.clone()) }
     defer Engine.release(move engine)
     let gate: CallGate = CallGate.new()
     let address: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK_ADDRESS), port)
-    let options: std.sys.ListenOptions = std.sys.ListenOptions { backlog: SERVER_TASKS.to_i32() }
-    let listener: std.os.Fd = std.sys.Net.listen(address, options) catch { error => return .Some("cannot listen on port ${port}: ${std.text.show(error.kind)}") }
+    let listen_options: std.sys.ListenOptions = std.sys.ListenOptions { backlog: SERVER_TASKS.to_i32() }
+    let listener: std.os.Fd = std.sys.Net.listen(address, listen_options) catch { error => return .Some("cannot listen on port ${port}: ${std.text.show(error.kind)}") }
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("package-cache: listening on 127.0.0.1:${port}")
     scope {
@@ -59,6 +80,49 @@ priv fn serve(port: u16, work_dir: str) -> Option<str>
         }
     }
     .None
+}
+
+/// Opens the cache, loading its saved state if there is a store, or fails with the reason.
+priv fn open_engine(work_dir: str, options: StoreOptions) -> Engine
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { StartError } {
+    if options.store is .None {
+        if options.key_prefix.is_some() || options.version_salt.is_some() || options.writable {
+            fail StartError { reason: "--key-prefix, --version-salt and --writable need --store" }
+        }
+        return Engine.open(work_dir) catch { error => fail directory_error(error) }
+    }
+    let config: gha_store.GhaStoreConfig = read_store_config(options)?
+    Engine.open_remote(work_dir, gha_store.GhaStore.new(move config), options.writable) catch { error => fail directory_error(error) }
+}
+
+/// Combines the options with the credentials that GitHub puts into the environment of a job.
+priv fn read_store_config(options: StoreOptions) -> gha_store.GhaStoreConfig needs { std.sys.Env } fails { StartError } {
+    if options.store != .Some("gha") {
+        fail StartError { reason: "the only supported --store is gha" }
+    }
+    gha_store.GhaStoreConfig {
+        results_url: std.sys.Env.var("ACTIONS_RESULTS_URL") ?? fail StartError { reason: "ACTIONS_RESULTS_URL is not set" },
+        runtime_token: std.sys.Env.var("ACTIONS_RUNTIME_TOKEN") ?? fail StartError { reason: "ACTIONS_RUNTIME_TOKEN is not set" },
+        key_prefix: options.key_prefix.clone() ?? fail StartError { reason: "--store needs --key-prefix" },
+        version_salt: options.version_salt.clone() ?? fail StartError { reason: "--store needs --version-salt" },
+        run_id: read_run_id(options.writable)?,
+    }
+}
+
+/// Returns an id for the names of saved indexes that differs between attempts of the same workflow run. Without
+/// `writable`, no index is saved and the id may be empty.
+priv fn read_run_id(writable: bool) -> str needs { std.sys.Env } fails { StartError } {
+    let .Some(run_id) = std.sys.Env.var("GITHUB_RUN_ID") else {
+        if writable {
+            fail StartError { reason: "GITHUB_RUN_ID is not set" }
+        }
+        return ""
+    }
+    if std.sys.Env.var("GITHUB_RUN_ATTEMPT") is .Some(attempt) { "${run_id}-${attempt}" } else { run_id }
+}
+
+priv fn directory_error(error: std.sys.IoError) -> StartError {
+    StartError { reason: "cannot use ${error.path}: ${std.text.show(error.kind)}" }
 }
 
 /// Flushes the server on `port` and prints its summary, or returns why that failed.

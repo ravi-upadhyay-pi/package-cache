@@ -1,20 +1,66 @@
-/// Stores action results in memory and blobs on local disk.
+/// Keeps action results and blobs for one run, and shares them between runs through a [[gha_store.GhaStore]].
 namespace package_cache
 
-/// Cache state shared by all connections. Must be given back with [[Engine.release]].
+/// The cache of one run, shared by all connections. Must be given back with [[Engine.release]].
 pub struct Engine {
-    priv staging_dir: str
+    priv work_dir: str
     /// Keeps temporary file names apart when two servers use the same directory.
     priv run_id: str
     priv state: std.sync.Shared<std.sync.Mutex<EngineState>>
+    priv chunk_fetches: std.sync.SingleFlight<ChunkId, (), ReadError>
+    /// `None` if the cache lives only as long as the server.
+    priv remote: Option<Remote>
+}
+
+/// Where the cache is kept between runs.
+priv struct Remote {
+    priv store: gha_store.GhaStore
+    priv writable: bool
+    /// False if a saved index may exist that could not be read. It must not be replaced then.
+    priv index_loaded: bool
 }
 
 priv struct EngineState {
-    priv action_results: Map<str, Vec<u8>> = Map.new()
-    /// Size of each stored blob by its hash.
+    /// What earlier runs saved.
+    priv index: Index = Index {}
+    /// Whether the index changed structurally (packs, actions, evictions, or pruning).
+    priv structural_changed: bool = false
+    /// Whether in-memory usage timestamps were refreshed during this run.
+    priv usage_changed: bool = false
+    priv new_action_results: Map<str, Vec<u8>> = Map.new()
+    /// Size of each blob uploaded in this run by its hash.
     priv staged_blobs: Map<str, u64> = Map.new()
+    /// State of each blob downloaded in this run by its hash.
+    priv fetched_blobs: Map<str, FetchedBlobState> = Map.new()
     priv uploads_started: u64 = 0
+    /// Cumulative nanoseconds spent waiting for on-demand pack validation across calls.
+    priv validation_ns: u64 = 0
     priv summary: RunSummary = RunSummary {}
+}
+
+@derive(Copy)
+priv struct FetchedBlobState {
+    priv size: u64
+    priv from_demand_chunk: bool
+    priv requested: bool = false
+}
+
+@derive(Copy, std.Eq)
+priv enum ReadReason { Demand, Internal }
+
+@derive(Copy, std.Eq)
+priv enum LocalHit { Staged, Fetched }
+
+priv enum ActionSnapshot {
+    Missing,
+    New { data: Vec<u8> },
+    Remote { data: Vec<u8>, pack_ids: Vec<gha_store.PackId> },
+}
+
+priv struct LoadedIndex {
+    /// `None` if a saved index may exist that could not be read.
+    priv index: Option<Index>
+    priv bytes_loaded: u64 = 0
 }
 
 /// A blob being written. It becomes visible only through [[Engine.finish_upload]].
@@ -33,52 +79,124 @@ pub enum UploadError {
     Disk { reason: str },
 }
 
-/// Creates an empty cache under `work_dir`. Files from other runs are neither used nor deleted.
+/// Why a stored blob could not be read.
+@derive(std.Eq, std.Show)
+pub enum ReadError {
+    /// The remote store did not answer. The blob may well exist.
+    Unavailable { reason: str },
+    Disk { reason: str },
+}
+
+/// Why the cache could not be saved. What earlier runs saved is still intact.
+@derive(std.Eq, std.Show)
+pub struct FlushError {
+    pub reason: str
+}
+
+/// Creates an empty cache under `work_dir` that ends with the server. Files from other runs are neither used nor deleted.
 pub fn Engine.open(work_dir: str) -> Engine needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    let staging_dir: str = std.path.join(work_dir, "staging")
-    std.sys.Fs.make_dir_all(staging_dir)?
-    let random_bytes: Vec<u8> = std.sys.Random.bytes(8) catch { error => fail std.sys.io_of(error.code, "random number generator") }
-    Engine { staging_dir, run_id: std.enc.hex_str(random_bytes.view_of()), state: std.sync.Shared.new_mutex<EngineState>(EngineState {}) }
+    let run_id: str = prepare_directories(work_dir)?
+    new_engine(work_dir, run_id, Index {}, .None, RunSummary {})
+}
+
+/// Like [[Engine.open]], but starts with what `store` holds and, if `writable`, saves the cache there at the end.
+pub fn Engine.open_remote(work_dir: str, move store: gha_store.GhaStore, writable: bool) -> Engine
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    errdefer gha_store.GhaStore.release(move store)
+    let started_ns: u64 = std.sys.Clock.now()
+    let run_id: str = prepare_directories(work_dir)?
+    let loaded: LoadedIndex = load_index(store, database_path(work_dir, run_id))?
+    let index_loaded: bool = loaded.index.is_some()
+    let summary: RunSummary = RunSummary { index_bytes_loaded: loaded.bytes_loaded, startup_ms: (std.sys.Clock.now() - started_ns) / 1_000_000 }
+    new_engine(work_dir, run_id, loaded.index ?? Index {}, .Some(Remote { store, writable, index_loaded }), summary)
 }
 
 pub fn Engine.release(move engine: Engine) {
-    let Engine { state, .. } = move engine
+    let Engine { state, chunk_fetches, remote, .. } = move engine
     std.sync.Shared.release_mutex(move state)
+    std.sync.SingleFlight.release(move chunk_fetches)
+    if move remote is .Some(Remote { store, .. }) {
+        gha_store.GhaStore.release(move store)
+    }
 }
 
-/// Returns the encoded `ActionResult` saved for `action`, if any.
-pub fn Engine.get_action_result(engine: Engine, action: Digest) -> Option<Vec<u8>> {
+/// Whether new entries outlive the run or the cache has no other purpose. Uploads are accepted in any case.
+pub fn Engine.is_writable(engine: Engine) -> bool {
+    if engine.remote is .Some(remote) { remote.writable && remote.index_loaded } else { true }
+}
+
+/// Returns the encoded `ActionResult` saved for `action`, if any, after verifying that the packs it needs still exist.
+pub fn Engine.get_action_result(engine: Engine, action: Digest) -> Option<Vec<u8>>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let snapshot: ActionSnapshot = std.sync.Shared.with_mutex(engine.state, { state => state.snapshot_action(action.hash) })
+    let found: Option<Vec<u8>> = match move snapshot {
+        .Missing => .None,
+        .New { data } => {
+            if engine.remote is .Some(remote) {
+                if engine.validate_new_action(remote.store, action.hash, data.view_of())? { .Some(data) } else { .None }
+            } else {
+                .Some(data)
+            }
+        },
+        .Remote { data, pack_ids } => {
+            if engine.remote is .Some(remote) {
+                engine.validate_packs(remote.store, pack_ids.view_of())?
+            }
+            let now_unix: i64 = unix_now()
+            std.sync.Shared.with_mutex(engine.state, { mut state =>
+                if state.new_action_results.contains(action.hash) || state.index.action_results.get_view(action.hash) is .None {
+                    return .None
+                }
+                state.index.refresh_action(action.hash, now_unix)
+                state.usage_changed = true
+                .Some(data)
+            })
+        },
+    }
     std.sync.Shared.with_mutex(engine.state, { mut state =>
-        let found: Option<Vec<u8>> = try state.action_results.get(action.hash)
         if found is .Some(_) { state.summary.action_hits += 1 } else { state.summary.action_misses += 1 }
-        found
     })
+    found
 }
 
 /// Saves the encoded `ActionResult` of `action`, replacing any earlier one.
 pub fn Engine.put_action_result(engine: Engine, action: Digest, move action_result: Vec<u8>) {
     std.sync.Shared.with_mutex(engine.state, { mut state =>
-        let _ = state.action_results.insert(action.hash.clone(), move action_result)
+        let _ = state.new_action_results.insert(action.hash.clone(), move action_result)
     })
 }
 
-pub fn Engine.has_blob(engine: Engine, digest: Digest) -> bool {
-    digest.is_empty() || std.sync.Shared.with_mutex(engine.state, { state => state.has_blob(digest) })
+/// Returns which of `digests` are missing after validating only the remote packs that could satisfy them.
+pub fn Engine.find_missing_blobs(engine: Engine, digests: [Digest]) -> Vec<Digest>
+    needs { http.Client, std.sys.Clock } fails { ReadError } {
+    if engine.remote is .Some(remote) {
+        let packs: Vec<gha_store.PackId> = std.sync.Shared.with_mutex(engine.state, { state => state.candidate_packs(digests) })
+        engine.validate_packs(remote.store, packs.view_of())?
+    }
+    std.sync.Shared.with_mutex(engine.state, { state => [digest.clone() for digest in digests if !state.has_blob_in_state(digest)] })
 }
 
-/// Returns the local file holding a non-empty blob, or `None` if the cache does not have it.
-/// The caller states how many bytes it will read, for the run summary.
-pub fn Engine.locate_blob(engine: Engine, digest: Digest, read_size: u64) -> Option<str> {
-    let found: bool = std.sync.Shared.with_mutex(engine.state, { mut state =>
-        if !state.has_blob(digest) {
+/// Returns a local file holding a non-empty blob, or `None` if the cache does not have it. Downloads the blob, and
+/// others that are likely needed next, if necessary. The caller states how many bytes it will read, for the summary.
+pub fn Engine.locate_blob(engine: Engine, digest: Digest, read_size: u64) -> Option<str>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let local: Option<(LocalHit, str)> = engine.local_hit(digest)
+    let was_local: bool = local.is_some()
+    let was_staged: bool = local is .Some((.Staged, _))
+    let path: Option<str> = if local is .Some((_, found)) { .Some(found) } else { engine.fetch_blob(digest, .Demand)? }
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        if path is .None {
             state.summary.blob_misses += 1
-            return false
+            return
         }
-        state.summary.blob_hits += 1
-        state.summary.bytes_read += read_size
-        true
+        if was_local { state.summary.disk_hits += 1 } else { state.summary.network_hits += 1 }
+        state.summary.bytes_served += read_size
+        if !was_staged && state.fetched_blobs.lookup(digest.hash) is .Some(entry) && entry.from_demand_chunk && !entry.requested {
+            state.fetched_blobs.insert(digest.hash.clone(), FetchedBlobState { size: entry.size, from_demand_chunk: true, requested: true })
+            state.summary.demand_requested_bytes += entry.size
+        }
     })
-    if found { .Some(engine.blob_path(digest)) } else { .None }
+    path
 }
 
 /// Starts writing a blob to a new temporary file.
@@ -87,7 +205,7 @@ pub fn Engine.begin_upload(engine: Engine, digest: Digest) -> BlobUpload needs {
         state.uploads_started += 1
         state.uploads_started
     })
-    let path: str = "${engine.blob_path(digest)}.${engine.run_id}.${upload_id}.upload"
+    let path: str = "${engine.staging_path(digest.hash)}.${engine.run_id}.${upload_id}.upload"
     append_to_file(path, []) catch { error => fail disk_error(error) }
     BlobUpload { digest: digest.clone(), path, hasher: std.crypto.Sha256.new(), written: 0 }
 }
@@ -121,28 +239,493 @@ pub fn Engine.finish_upload(engine: Engine, mut upload: BlobUpload) needs { std.
         upload.discard()
         return
     }
-    std.sys.Fs.rename(upload.path, engine.blob_path(upload.digest)) catch { error => fail disk_error(error) }
+    std.sys.Fs.rename(upload.path, engine.staging_path(upload.digest.hash)) catch { error => fail disk_error(error) }
     std.sync.Shared.with_mutex(engine.state, { mut state =>
-        if !state.has_blob(upload.digest) {
+        if state.staged_blobs.lookup(upload.digest.hash) is .None {
             state.staged_blobs.insert(upload.digest.hash.clone(), upload.digest.size)
             state.summary.blobs_stored += 1
-            state.summary.bytes_stored += upload.digest.size
         }
     })
 }
 
-/// Ends the run and returns what happened during it. Callers must have stopped all other calls.
-pub fn Engine.flush(engine: Engine) -> RunSummary {
-    std.sync.Shared.with_mutex(engine.state, { state => state.summary })
+/// Ends the run: saves what is new, if this cache may be saved, and returns what happened during the run. Callers must
+/// have stopped all other calls.
+pub fn Engine.flush(engine: Engine) -> RunSummary needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let now_unix: i64 = unix_now()
+    if engine.remote is .Some(remote) && remote.writable && remote.index_loaded {
+        engine.save(remote.store, now_unix)?
+    }
+    let traffic: gha_store.StoreStats = if engine.remote is .Some(remote) { remote.store.stats() } else { gha_store.StoreStats {} }
+    let peak_rss_bytes: Option<u64> = std.perf.peak_rss_bytes()
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.summary.packs_in_use = state.index.packs.len()
+        state.summary.validation_ms = state.validation_ns / 1_000_000
+        state.summary.traffic = traffic
+        state.summary.flush_ms = (std.sys.Clock.now() - started_ns) / 1_000_000
+        state.summary.peak_rss_bytes = peak_rss_bytes
+        state.summary.clone()
+    })
 }
 
-priv fn Engine.blob_path(engine: Engine, digest: Digest) -> str {
-    std.path.join(engine.staging_dir, digest.hash)
+/// Creates the directories of the cache and returns a new random id for this run.
+priv fn prepare_directories(work_dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(work_dir, "staging"))?
+    std.sys.Fs.make_dir_all(std.path.join(work_dir, "blobs"))?
+    let random_bytes: Vec<u8> = std.sys.Random.bytes(8) catch { error => fail std.sys.io_of(error.code, "random number generator") }
+    std.enc.hex_str(random_bytes.view_of())
 }
 
-priv fn EngineState.has_blob(state: EngineState, digest: Digest) -> bool {
-    let stored_size: Option<u64> = try state.staged_blobs.get(digest.hash)
-    stored_size == .Some(digest.size)
+priv fn new_engine(work_dir: str, move run_id: str, move index: Index, move remote: Option<Remote>, move summary: RunSummary) -> Engine {
+    let state: EngineState = EngineState { index, summary }
+    Engine { work_dir: work_dir.clone(), run_id, state: std.sync.Shared.new_mutex<EngineState>(move state), chunk_fetches: std.sync.SingleFlight.new(), remote }
+}
+
+/// Loads the saved index without validating its packs yet. Returns `None` if the store does not answer, and an empty
+/// index if there is none or if it is damaged.
+priv fn load_index(store: gha_store.GhaStore, database_path: str) -> LoadedIndex
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let saved: Option<Vec<u8>> = store.load_index() catch { error => return LoadedIndex { index: report_unavailable(error) } }
+    let .Some(bytes) = saved else { return LoadedIndex { index: .Some(Index {}) } }
+    let bytes_loaded: u64 = bytes.len()
+    let index: Index = Index.decode(bytes.view_of(), database_path) catch {
+        IndexError.Disk { error } => fail error,
+        IndexError.Database { detail } => {
+            std.sys.Stdio.eprintln("package-cache: the saved index is damaged, starting with an empty cache: ${detail}")
+            return LoadedIndex { index: .Some(Index {}), bytes_loaded }
+        },
+    }
+    LoadedIndex { index: .Some(index), bytes_loaded }
+}
+
+priv fn report_unavailable(error: gha_store.StoreError) -> Option<Index> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("package-cache: starting with an empty cache that will not be saved: ${store_error_text(error)}")
+    .None
+}
+
+/// Checks `pack_ids` against `store` without holding `engine.state`, and forgets any pack reported missing.
+priv fn Engine.validate_packs(engine: Engine, store: gha_store.GhaStore, pack_ids: [gha_store.PackId])
+    needs { http.Client, std.sys.Clock } fails { ReadError } {
+    if pack_ids.is_empty() {
+        return
+    }
+    let started_ns: u64 = std.sys.Clock.now()
+    let outcome: Result<Set<gha_store.PackId>, gha_store.StoreError> = try store.find_missing_packs(pack_ids)
+    let elapsed_ns: u64 = std.sys.Clock.now() - started_ns
+    std.sync.Shared.with_mutex(engine.state, { mut state => state.validation_ns += elapsed_ns })
+    let missing: Set<gha_store.PackId> = match outcome {
+        .Ok(found) => found,
+        .Err(error) => fail ReadError.Unavailable { reason: store_error_text(error) },
+    }
+    if missing.is_empty() {
+        return
+    }
+    std.sync.Shared.with_mutex(engine.state, { mut state => state.evict_packs(missing) })
+}
+
+/// Verifies that a result saved in this run only refers to readable outputs and valid packs.
+priv fn Engine.validate_new_action(engine: Engine, store: gha_store.GhaStore, action_hash: str, data: [u8]) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let outputs: Vec<OutputBlob> = engine.read_outputs(data) catch {
+        OutputError.Unreadable { .. } | OutputError.Missing { .. } => return false,
+        OutputError.Read { error } => fail error,
+    }
+    let (all_known, packs): (bool, Vec<gha_store.PackId>) = std.sync.Shared.with_mutex(engine.state, { state =>
+        (!outputs.any({ output => !state.has_blob_in_state(output.digest) }), state.output_candidate_packs(outputs.view_of()))
+    })
+    if !all_known {
+        return false
+    }
+    engine.validate_packs(store, packs.view_of())?
+    std.sync.Shared.with_mutex(engine.state, { state =>
+        let .Some(current) = state.new_action_results.get_view(action_hash) else { return false }
+        current == data && !outputs.any({ output => !state.has_blob_in_state(output.digest) })
+    })
+}
+
+/// Downloads the chunk that holds a blob, unless another task is already doing so, and returns the blob's local file.
+priv fn Engine.fetch_blob(engine: Engine, digest: Digest, reason: ReadReason) -> Option<str>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let .Some(remote) = engine.remote else { return .None }
+    let entry: Option<BlobEntry> = std.sync.Shared.with_mutex(engine.state, { state => state.index.locate(digest) })
+    let chunk_id: ChunkId = (entry ?? return .None).chunk_id
+    let outcome: Result<Result<(), ReadError>, std.tasks.Cancelled> =
+        try engine.chunk_fetches.run_cloned(chunk_id, || -> Result<(), ReadError> { try engine.fetch_chunk(remote.store, chunk_id, reason) })
+    let .Ok(result) = outcome else { fail ReadError.Unavailable { reason: "the download was cancelled" } }
+    result?
+    engine.local_path(digest)
+}
+
+/// Downloads a chunk and stores all its blobs locally. If its pack is gone or damaged, forgets the pack instead.
+priv fn Engine.fetch_chunk(engine: Engine, store: gha_store.GhaStore, chunk_id: ChunkId, reason: ReadReason)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let wanted: Option<ChunkFetch> = std.sync.Shared.with_mutex(engine.state, { state => state.start_fetch(chunk_id) })
+    let .Some(ChunkFetch { chunk, blobs }) = wanted else { return }
+    let compressed: Option<Vec<u8>> = store.get_range(chunk.pack_id, chunk.offset, chunk.length) catch {
+        error => fail ReadError.Unavailable { reason: store_error_text(error) },
+    }
+    let unpacked: Option<Vec<FetchedBlob>> = (try unpack_chunk(compressed ?? [], chunk.uncompressed_len, blobs.view_of())).ok()
+    let .Some(verified) = unpacked else {
+        let missing: Set<gha_store.PackId> = Set.new()
+        let _ = missing.insert(chunk.pack_id)
+        std.sync.Shared.with_mutex(engine.state, { mut state => state.evict_packs(missing) })
+        return
+    }
+    for blob in verified {
+        std.sys.Fs.write_atomic(engine.fetched_path(blob.hash), blob.bytes) catch { error => fail ReadError.Disk { reason: io_error_text(error) } }
+    }
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        let is_demand: bool = reason == .Demand
+        let unpacked_new: bool = false
+        for blob in verified {
+            if !state.fetched_blobs.contains(blob.hash) {
+                unpacked_new = true
+                state.fetched_blobs.insert(blob.hash.clone(), FetchedBlobState { size: blob.bytes.len(), from_demand_chunk: is_demand })
+            }
+        }
+        if is_demand && unpacked_new {
+            state.summary.demand_unpacked_bytes += chunk.uncompressed_len
+        }
+    })
+}
+
+/// A chunk to download, and the blobs in it.
+priv struct ChunkFetch {
+    priv chunk: ChunkEntry
+    priv blobs: Vec<BlobRange>
+}
+
+/// Where a blob is in an uncompressed chunk.
+@derive(std.Eq, std.Show)
+priv struct BlobRange {
+    priv hash: str
+    priv offset: u64
+    priv length: u64
+}
+
+@derive(std.Eq, std.Show)
+priv struct FetchedBlob {
+    priv hash: str
+    priv bytes: Vec<u8>
+}
+
+/// Splits a chunk into its blobs and checks each against its hash.
+priv fn unpack_chunk(compressed: [u8], uncompressed_len: u64, blobs: [BlobRange]) -> Vec<FetchedBlob> fails { CorruptChunk }
+    ensures { unpacked => unpacked.len() == blobs.len() } {
+    let bytes: Vec<u8> = decompress_chunk(compressed, uncompressed_len)?
+    let unpacked: Vec<FetchedBlob> = []
+    for blob in blobs {
+        if blob.offset > bytes.len() || blob.length > bytes.len() - blob.offset {
+            fail CorruptChunk {}
+        }
+        let content: Vec<u8> = bytes.slice(blob.offset, blob.offset + blob.length)
+        if std.enc.hex_32(std.crypto.sha256(content.view_of())) != blob.hash {
+            fail CorruptChunk {}
+        }
+        unpacked.push(FetchedBlob { hash: blob.hash.clone(), bytes: content })
+    }
+    unpacked
+}
+
+priv struct NewAction {
+    priv hash: str
+    priv data: Vec<u8>
+    /// `None` if they could not be determined.
+    priv outputs: Option<Vec<OutputBlob>>
+}
+
+/// Why an action result's output blobs could not be resolved.
+priv enum OutputError {
+    Unreadable { reason: str },
+    Missing { reason: str },
+    Read { error: ReadError },
+}
+
+/// Uploads the new blobs in packs, runs pruning independently of the usage gate, and publishes an index only when needed.
+priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let actions: Vec<NewAction> = engine.read_new_actions()?
+    if !actions.is_empty() {
+        let packs_to_check: Vec<gha_store.PackId> = std.sync.Shared.with_mutex(engine.state, { state => state.save_candidate_packs(actions.view_of()) })
+        engine.validate_packs(store, packs_to_check.view_of()) catch { error => fail FlushError { reason: "cannot validate packs: ${read_error_text(error)}" } }
+        let planned: Vec<PlannedBlob> = engine.find_new_blobs(actions.view_of())
+        let package_dirs: Map<str, str> = Map.new()
+        for blob in planned {
+            package_dirs.insert(blob.digest.hash.clone(), blob.origin.package_dir.clone())
+        }
+        engine.upload_blobs(store, plan_chunks(planned), package_dirs)?
+    }
+    let snapshot: Option<(i64, Vec<u8>)> = engine.finish_index(actions.view_of(), now_unix) catch { error => fail FlushError { reason: "cannot write the index: ${std.text.show(error)}" } }
+    let .Some((previous_day, index_bytes)) = snapshot else { return }
+    store.save_index(index_bytes.view_of()) catch { error => {
+        std.sync.Shared.with_mutex(engine.state, { mut state => state.index.saved_day = previous_day })
+        fail FlushError { reason: "cannot save the index: ${store_error_text(error)}" }
+    } }
+    std.sync.Shared.with_mutex(engine.state, { mut state => state.summary.index_bytes_saved = index_bytes.len() })
+}
+
+/// Adds the new action results to the index, drops what is too old or unreachable, and encodes the index if it should be published.
+priv fn Engine.finish_index(engine: Engine, actions: [NewAction], now_unix: i64) -> Option<(i64, Vec<u8>)> needs { std.sys.Fs } fails { IndexError } {
+    let database_path: str = database_path(engine.work_dir, engine.run_id)
+    let encoded: Result<Option<(i64, Vec<u8>)>, IndexError> = std.sync.Shared.with_mutex(engine.state, { mut state =>
+        for action in actions {
+            state.save_action_result(action, now_unix)
+        }
+        if state.index.prune(now_unix) {
+            state.structural_changed = true
+        }
+        if !state.should_publish(now_unix) {
+            return .Ok(.None)
+        }
+        let previous_day: i64 = state.index.saved_day
+        state.index.mark_saved(now_unix)
+        try { .Some((previous_day, state.index.encode(database_path)?)) }
+    })
+    encoded?
+}
+
+/// Returns this run's action results in a fixed order, so that equal builds produce equal packs.
+priv fn Engine.read_new_actions(engine: Engine) -> Vec<NewAction> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let results: Map<str, Vec<u8>> = std.sync.Shared.with_mutex(engine.state, { state => state.new_action_results.clone() })
+    let hashes: Vec<str> = results.keys()
+    hashes.sort()
+    let actions: Vec<NewAction> = []
+    for hash in hashes {
+        let data: Vec<u8> = results.lookup(hash) ?? []
+        let outputs: Option<Vec<OutputBlob>> = engine.read_action_outputs(data.view_of())?
+        actions.push(NewAction { hash: hash.clone(), data, outputs })
+    }
+    actions
+}
+
+priv fn Engine.read_action_outputs(engine: Engine, action_result: [u8]) -> Option<Vec<OutputBlob>>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    .Some(engine.read_outputs(action_result) catch {
+        OutputError.Unreadable { .. } | OutputError.Missing { .. } => return .None,
+        OutputError.Read { error } => fail FlushError { reason: "cannot read action outputs: ${read_error_text(error)}" },
+    })
+}
+
+priv fn Engine.read_outputs(engine: Engine, action_result: [u8]) -> Vec<OutputBlob> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { OutputError } {
+    let trees: Map<str, Vec<u8>> = Map.new()
+    let digests: Vec<Digest> = tree_digests(action_result) catch { UnreadableOutputs {} => fail OutputError.Unreadable { reason: "the action result is malformed" } }
+    for digest in digests {
+        trees.insert(digest.hash.clone(), engine.read_stored_blob(digest)?)
+    }
+    output_blobs(action_result, trees) catch { UnreadableOutputs {} => fail OutputError.Unreadable { reason: "the action result or one of its trees is malformed" } }
+}
+
+/// Reads a stored blob for the cache's own use, downloading it if necessary.
+priv fn Engine.read_stored_blob(engine: Engine, digest: Digest) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { OutputError } {
+    let local_path: Option<str> = engine.local_path(digest)
+    let path: Option<str> = if local_path.is_some() { local_path } else {
+        engine.fetch_blob(digest, .Internal) catch { error => fail OutputError.Read { error } }
+    }
+    let .Some(found) = path else { fail OutputError.Missing { reason: "blob ${digest.hash} is gone" } }
+    std.sys.Fs.read(found) catch { error => fail OutputError.Read { error: ReadError.Disk { reason: io_error_text(error) } } }
+}
+
+/// Returns the uploaded blobs that a complete new action refers to and the index lacks.
+priv fn Engine.find_new_blobs(engine: Engine, actions: [NewAction]) -> Vec<PlannedBlob> {
+    std.sync.Shared.with_mutex(engine.state, { state =>
+        let origins: Map<str, BlobOrigin> = Map.new()
+        let action_id: u64 = 0
+        for action in actions {
+            action_id += 1
+            let .Some(outputs) = action.outputs else { continue }
+            if outputs.any({ output => !state.is_persistable(output.digest) }) {
+                continue
+            }
+            for output in outputs {
+                if !output.digest.is_empty() && !origins.contains(output.digest.hash) {
+                    origins.insert(output.digest.hash.clone(), BlobOrigin { package_dir: output.package_dir.clone(), action_id })
+                }
+            }
+        }
+        let blobs: Vec<PlannedBlob> = []
+        for hash in state.staged_blobs.keys_view() {
+            let digest: Digest = Digest { hash: hash.clone(), size: state.staged_blobs.lookup(hash) ?? 0 }
+            if state.index.locate(digest) is .None && origins.lookup(hash) is .Some(origin) {
+                blobs.push(PlannedBlob { digest, origin })
+            }
+        }
+        blobs
+    })
+}
+
+/// Uploads chunks in as few packs as their size limit allows, holding one pack in memory at a time.
+priv fn Engine.upload_blobs(engine: Engine, store: gha_store.GhaStore, chunks: Vec<Vec<Digest>>, package_dirs: Map<str, str>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let draft: PackDraft = PackDraft {}
+    for blobs in chunks {
+        let bytes: Vec<u8> = []
+        for blob in blobs {
+            let part: Vec<u8> = std.sys.Fs.read(engine.staging_path(blob.hash)) catch { error => fail FlushError { reason: "cannot read a blob: ${io_error_text(error)}" } }
+            bytes.append_move(move part)
+        }
+        let compressed: Vec<u8> = compress_chunk(bytes.view_of())
+        if !draft.has_room_for(compressed.len()) {
+            engine.upload_pack(store, draft, package_dirs)?
+            draft = PackDraft {}
+        }
+        draft.append(compressed.view_of(), blobs.clone())
+    }
+    if !draft.chunks.is_empty() {
+        engine.upload_pack(store, draft, package_dirs)?
+    }
+}
+
+priv fn Engine.upload_pack(engine: Engine, store: gha_store.GhaStore, draft: PackDraft, package_dirs: Map<str, str>)
+    needs { http.Client, std.sys.Clock } fails { FlushError } {
+    let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(draft.bytes.view_of())) }
+    let created: bool = store.put_pack(pack_id, draft.bytes.view_of()) catch { error => fail pack_error(error) }
+    if !created {
+        // The key names the content, so an existing pack is as good as ours, but it may never have been completed.
+        let missing: Set<gha_store.PackId> = store.find_missing_packs([pack_id.clone()]) catch { error => fail pack_error(error) }
+        if !missing.is_empty() {
+            fail FlushError { reason: "pack ${pack_id.value} is reserved but was never uploaded" }
+        }
+    }
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.index.add_pack(pack_id, draft, package_dirs)
+        state.structural_changed = true
+        if created { state.summary.packs_uploaded += 1 }
+    })
+}
+
+priv fn Engine.local_path(engine: Engine, digest: Digest) -> Option<str> {
+    if engine.local_hit(digest) is .Some((_, path)) { .Some(path) } else { .None }
+}
+
+priv fn Engine.local_hit(engine: Engine, digest: Digest) -> Option<(LocalHit, str)> {
+    let hit: Option<LocalHit> = std.sync.Shared.with_mutex(engine.state, { state =>
+        if state.staged_blobs.lookup(digest.hash) == .Some(digest.size) {
+            return .Some(.Staged)
+        }
+        if state.fetched_size(digest.hash) == .Some(digest.size) { .Some(.Fetched) } else { .None }
+    })
+    match hit {
+        .Some(.Staged) => .Some((.Staged, engine.staging_path(digest.hash))),
+        .Some(.Fetched) => .Some((.Fetched, engine.fetched_path(digest.hash))),
+        .None => .None,
+    }
+}
+
+priv fn Engine.staging_path(engine: Engine, blob_hash: str) -> str {
+    std.path.join(std.path.join(engine.work_dir, "staging"), blob_hash)
+}
+
+priv fn Engine.fetched_path(engine: Engine, blob_hash: str) -> str {
+    std.path.join(std.path.join(engine.work_dir, "blobs"), blob_hash)
+}
+
+priv fn EngineState.snapshot_action(state: EngineState, action_hash: str) -> ActionSnapshot {
+    if state.new_action_results.lookup(action_hash) is .Some(data) {
+        return .New { data }
+    }
+    let entry: ActionEntry = state.index.action_results.lookup(action_hash) ?? return .Missing
+    let pack_ids: Vec<gha_store.PackId> = state.index.packs_for_blobs(entry.blob_hashes.view_of()) ?? return .Missing
+    .Remote { data: entry.data, pack_ids }
+}
+
+priv fn EngineState.has_blob_in_state(state: EngineState, digest: Digest) -> bool {
+    state.is_present_locally(digest) || state.index.locate(digest).is_some()
+}
+
+priv fn EngineState.is_present_locally(state: EngineState, digest: Digest) -> bool {
+    digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || state.fetched_size(digest.hash) == .Some(digest.size)
+}
+
+priv fn EngineState.fetched_size(state: EngineState, hash: str) -> Option<u64> {
+    if state.fetched_blobs.get_view(hash) is .Some(entry) { .Some(entry.size) } else { .None }
+}
+
+priv fn EngineState.candidate_packs(state: EngineState, digests: [Digest]) -> Vec<gha_store.PackId> {
+    let packs: Set<gha_store.PackId> = Set.new()
+    for digest in digests {
+        if !state.is_present_locally(digest) {
+            state.add_indexed_pack(digest, mut packs)
+        }
+    }
+    packs.items()
+}
+
+priv fn EngineState.output_candidate_packs(state: EngineState, outputs: [OutputBlob]) -> Vec<gha_store.PackId> {
+    let packs: Set<gha_store.PackId> = Set.new()
+    for output in outputs {
+        if !state.is_present_locally(output.digest) {
+            state.add_indexed_pack(output.digest, mut packs)
+        }
+    }
+    packs.items()
+}
+
+priv fn EngineState.is_persistable(state: EngineState, digest: Digest) -> bool {
+    digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || state.index.locate(digest).is_some()
+}
+
+priv fn EngineState.should_publish(state: EngineState, now_unix: i64) -> bool {
+    state.structural_changed || (state.usage_changed && state.index.needs_usage_save(now_unix))
+}
+
+/// Returns remote packs relied on by persistable new action results (covering staged-blob deduplication too).
+priv fn EngineState.save_candidate_packs(state: EngineState, actions: [NewAction]) -> Vec<gha_store.PackId> {
+    let packs: Set<gha_store.PackId> = Set.new()
+    for action in actions {
+        let .Some(outputs) = action.outputs else { continue }
+        if outputs.any({ output => !state.is_persistable(output.digest) }) {
+            continue
+        }
+        for output in outputs {
+            if !output.digest.is_empty() {
+                state.add_indexed_pack(output.digest, mut packs)
+            }
+        }
+    }
+    packs.items()
+}
+
+priv fn EngineState.evict_packs(mut state: EngineState, missing: Set<gha_store.PackId>) {
+    let before: u64 = state.index.packs.len()
+    state.index.evict_packs(missing)
+    let evicted: u64 = before - state.index.packs.len()
+    state.summary.packs_evicted += evicted
+    if evicted > 0 { state.structural_changed = true }
+}
+
+priv fn EngineState.add_indexed_pack(state: EngineState, digest: Digest, mut packs: Set<gha_store.PackId>) {
+    if state.index.locate(digest) is .Some(entry) && state.index.chunks.get_view(entry.chunk_id) is .Some(chunk) {
+        let _ = packs.insert(chunk.pack_id.clone())
+    }
+}
+
+/// Returns the chunk to download, or `None` if its blobs are already here or it no longer exists.
+priv fn EngineState.start_fetch(state: EngineState, chunk_id: ChunkId) -> Option<ChunkFetch> {
+    let chunk: ChunkEntry = state.index.chunks.lookup(chunk_id) ?? return .None
+    if !chunk.blob_hashes.any({ hash => !state.fetched_blobs.contains(hash) }) {
+        return .None
+    }
+    let blobs: Vec<BlobRange> = []
+    for hash in chunk.blob_hashes {
+        if state.index.blobs.lookup(hash) is .Some(entry) && entry.chunk_id == chunk_id {
+            blobs.push(BlobRange { hash: hash.clone(), offset: entry.offset_in_chunk, length: entry.length })
+        }
+    }
+    .Some(ChunkFetch { chunk, blobs })
+}
+
+/// Adds an action result to the index if every blob it refers to is there.
+priv fn EngineState.save_action_result(mut state: EngineState, action: NewAction, now_unix: i64) {
+    let digests: Option<Vec<Digest>> = if action.outputs is .Some(outputs) { .Some([output.digest.clone() for output in outputs]) } else { .None }
+    let blob_hashes: Option<Vec<str>> = if digests is .Some(blobs) { state.index.resolve_action_blobs(blobs.view_of()) } else { .None }
+    let .Some(needed) = blob_hashes else {
+        state.summary.actions_skipped += 1
+        return
+    }
+    if state.index.add_action_result(action.hash, action.data.clone(), needed, now_unix) {
+        state.structural_changed = true
+    } else {
+        state.usage_changed = true
+    }
 }
 
 /// Appends to a file, creating it if necessary. Unlike `Fs.write`, this does not wait for the disk.
@@ -152,6 +735,34 @@ priv fn append_to_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.
     std.sys.Fs.write_all(file, bytes)?
 }
 
+priv fn database_path(work_dir: str, run_id: str) -> str {
+    std.path.join(work_dir, "index.${run_id}.sqlite")
+}
+
+priv fn unix_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
 priv fn disk_error(error: std.sys.IoError) -> UploadError {
-    UploadError.Disk { reason: "${std.text.show(error.kind)}: ${error.path}" }
+    UploadError.Disk { reason: io_error_text(error) }
+}
+
+priv fn pack_error(error: gha_store.StoreError) -> FlushError {
+    FlushError { reason: "cannot upload a pack: ${store_error_text(error)}" }
+}
+
+priv fn io_error_text(error: std.sys.IoError) -> str {
+    "${std.text.show(error.kind)}: ${error.path}"
+}
+
+priv fn read_error_text(error: ReadError) -> str {
+    match error {
+        .Unavailable { reason } | .Disk { reason } => reason.clone(),
+    }
+}
+
+priv fn store_error_text(error: gha_store.StoreError) -> str {
+    match error {
+        .Unavailable { detail } | .Rejected { detail } => detail.clone(),
+    }
 }
