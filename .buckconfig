@@ -1,0 +1,46 @@
+[cells]
+root = .
+rules_proto = rules_proto
+third_party_proto = third_party_proto
+rules_blood = rules_blood
+rules_blood_proto = rules_blood_proto
+prelude = prelude
+toolchains = none
+none = none
+
+[external_cells]
+rules_proto = git
+third_party_proto = git
+rules_blood = git
+rules_blood_proto = git
+prelude = bundled
+
+[external_cell_rules_proto]
+git_origin = https://github.com/ravi-upadhyay-pi/rules-proto.git
+commit_hash = 770f8c77bee4aac6d0c9dcd2a50667d263305f33
+
+[external_cell_third_party_proto]
+git_origin = https://github.com/ravi-upadhyay-pi/third-party-proto.git
+commit_hash = bdbebf924e592ed10397018c1e73816093357c79
+
+[external_cell_rules_blood]
+git_origin = https://github.com/ravi-upadhyay-pi/rules-blood.git
+commit_hash = 7a15d2b0ffe7b8c1379d89d8aeb3b05ec63ec0fd
+
+[external_cell_rules_blood_proto]
+git_origin = https://github.com/ravi-upadhyay-pi/rules-blood-proto.git
+commit_hash = 622d2109d07578ef535c79664dc8411cabe21d92
+
+[cell_aliases]
+config = prelude
+ovr_config = prelude
+fbcode = none
+fbsource = none
+fbcode_macros = none
+buck = none
+
+[parser]
+target_platform_detector_spec = target:root//...->prelude//platforms:default target:rules_proto//...->prelude//platforms:default target:third_party_proto//...->prelude//platforms:default target:rules_blood//...->prelude//platforms:default target:rules_blood_proto//...->prelude//platforms:default
+
+[build]
+execution_platforms = prelude//platforms:default

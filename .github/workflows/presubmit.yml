@@ -1,0 +1,19 @@
+name: Presubmit
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  # Builds, tests and lints on every supported platform, then runs a real Buck2 build against the server.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+      - run: buck2 build //...
+      - run: buck2 test //...
+      - run: e2e/run_local_e2e.sh "$(buck2 build //package_cache:package_cache --show-full-simple-output)"

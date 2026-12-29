@@ -1,0 +1,164 @@
+/// Tests for the local cache.
+namespace package_cache
+
+test "Engine.getActionResult_savedAction_returnsLatestBytes" {
+    provide { std.sys.Host } {
+        // Arrange: an engine where one action was saved twice.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let action: Digest = digest_of(b"action")
+        engine.put_action_result(action, b"old")
+        engine.put_action_result(action, b"new")
+
+        // Act: look up that action and an unknown one.
+        let found: Option<Vec<u8>> = engine.get_action_result(action)
+        let unknown: Option<Vec<u8>> = engine.get_action_result(digest_of(b"other"))
+
+        // Assert: the latest bytes are returned, and only for the saved action.
+        assert found == .Some(b"new")
+        assert unknown.is_none()
+    }
+}
+
+test "Engine.finishUpload_matchingBytes_makesBlobReadable" {
+    provide { std.sys.Host } {
+        // Arrange: an upload that arrives in two parts.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let digest: Digest = digest_of(b"hello world")
+        let upload: BlobUpload = engine.begin_upload(digest)?
+        upload.append(b"hello ")?
+        upload.append(b"world")?
+        assert !engine.has_blob(digest)
+
+        // Act: finish it.
+        engine.finish_upload(mut upload)?
+
+        // Assert: the blob is now present with the same bytes.
+        assert engine.has_blob(digest)
+        let .Some(path) = engine.locate_blob(digest, digest.size) else { assert false; return }
+        assert std.sys.Fs.read(path)? == b"hello world"
+    }
+}
+
+test "Engine.finishUpload_wrongBytes_leavesNothingBehind" {
+    provide { std.sys.Host } {
+        // Arrange: an upload with the right length but the wrong content.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let digest: Digest = digest_of(b"good")
+        let upload: BlobUpload = engine.begin_upload(digest)?
+        upload.append(b"evil")?
+
+        // Act: try to finish it.
+        let outcome: Result<(), UploadError> = try engine.finish_upload(mut upload)
+
+        // Assert: the blob is refused and its partial file is gone.
+        assert outcome is .Err(.DigestMismatch)
+        assert !engine.has_blob(digest)
+        assert std.sys.Fs.list("${directory.path()}/staging")?.is_empty()
+    }
+}
+
+test "BlobUpload.append_moreThanDeclaredSize_fails" {
+    provide { std.sys.Host } {
+        // Arrange: an upload declared to be four bytes long.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let upload: BlobUpload = engine.begin_upload(digest_of(b"four"))?
+
+        // Act: send five bytes.
+        let outcome: Result<(), UploadError> = try upload.append(b"fives")
+
+        // Assert: they are refused before anything is written.
+        assert outcome is .Err(.DigestMismatch)
+        assert upload.written() == 0
+    }
+}
+
+test "Engine.hasBlob_emptyBlob_isAlwaysPresent" {
+    provide { std.sys.Host } {
+        // Arrange: a new engine.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+
+        // Act: ask for the empty blob.
+        let present: bool = engine.has_blob(digest_of(b""))
+
+        // Assert: it is present although nothing was stored.
+        assert present
+    }
+}
+
+test "Engine.hasBlob_wrongSize_returnsFalse" {
+    provide { std.sys.Host } {
+        // Arrange: a stored blob, and its hash and the empty hash with false sizes.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let stored: Digest = upload_blob(engine, b"blob")?
+        let forged: Vec<Digest> = [Digest { hash: stored.hash.clone(), size: 5 }, Digest { hash: EMPTY_BLOB_HASH, size: 7 }]
+
+        // Act and assert: neither false digest is found.
+        for digest in forged {
+            assert !engine.has_blob(digest)
+            assert engine.locate_blob(digest, digest.size).is_none()
+        }
+    }
+}
+
+test "Engine.open_directoryInUse_startsEmptyAndKeepsFiles" {
+    provide { std.sys.Host } {
+        // Arrange: a directory where another engine stored a blob.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let other: Engine = Engine.open(directory.path())?
+        defer Engine.release(move other)
+        let digest: Digest = upload_blob(other, b"blob")?
+
+        // Act: open a second engine there.
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+
+        // Assert: the new engine does not list the blob, and the other one can still read it.
+        assert !engine.has_blob(digest)
+        let .Some(path) = other.locate_blob(digest, digest.size) else { assert false; return }
+        assert std.sys.Fs.read(path)? == b"blob"
+    }
+}
+
+test "Engine.flush_afterHitsAndMisses_countsThem" {
+    provide { std.sys.Host } {
+        // Arrange: one blob stored twice, one hit and one miss of each type.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let stored: Digest = upload_blob(engine, b"12345")?
+        let _ = upload_blob(engine, b"12345")?
+        engine.put_action_result(stored, b"result")
+        let _ = engine.get_action_result(stored)
+        let _ = engine.get_action_result(digest_of(b"unknown"))
+        let _ = engine.locate_blob(stored, stored.size)
+        let _ = engine.locate_blob(digest_of(b"unknown"), 7)
+
+        // Act: end the run.
+        let summary: RunSummary = engine.flush()
+
+        // Assert: each event is counted once.
+        assert summary == RunSummary {
+            action_hits: 1, action_misses: 1, blob_hits: 1, blob_misses: 1, blobs_stored: 1, bytes_read: 5, bytes_stored: 5,
+        }
+    }
+}

@@ -1,0 +1,11 @@
+[cells]
+root = .
+
+[build]
+execution_platforms = //:platform
+
+[buildfile]
+name = BUCK.fixture
+
+[buck2]
+default_allow_cache_upload = true

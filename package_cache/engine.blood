@@ -1,0 +1,157 @@
+/// Stores action results in memory and blobs on local disk.
+namespace package_cache
+
+/// Cache state shared by all connections. Must be given back with [[Engine.release]].
+pub struct Engine {
+    priv staging_dir: str
+    /// Keeps temporary file names apart when two servers use the same directory.
+    priv run_id: str
+    priv state: std.sync.Shared<std.sync.Mutex<EngineState>>
+}
+
+priv struct EngineState {
+    priv action_results: Map<str, Vec<u8>> = Map.new()
+    /// Size of each stored blob by its hash.
+    priv staged_blobs: Map<str, u64> = Map.new()
+    priv uploads_started: u64 = 0
+    priv summary: RunSummary = RunSummary {}
+}
+
+/// A blob being written. It becomes visible only through [[Engine.finish_upload]].
+pub struct BlobUpload {
+    priv digest: Digest
+    priv path: str
+    priv hasher: std.crypto.Sha256
+    priv written: u64
+}
+
+/// Why a blob was not stored.
+@derive(std.Eq, std.Show)
+pub enum UploadError {
+    /// The bytes do not have the declared hash and size.
+    DigestMismatch,
+    Disk { reason: str },
+}
+
+/// Creates an empty cache under `work_dir`. Files from other runs are neither used nor deleted.
+pub fn Engine.open(work_dir: str) -> Engine needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let staging_dir: str = std.path.join(work_dir, "staging")
+    std.sys.Fs.make_dir_all(staging_dir)?
+    let random_bytes: Vec<u8> = std.sys.Random.bytes(8) catch { error => fail std.sys.io_of(error.code, "random number generator") }
+    Engine { staging_dir, run_id: std.enc.hex_str(random_bytes.view_of()), state: std.sync.Shared.new_mutex<EngineState>(EngineState {}) }
+}
+
+pub fn Engine.release(move engine: Engine) {
+    let Engine { state, .. } = move engine
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Returns the encoded `ActionResult` saved for `action`, if any.
+pub fn Engine.get_action_result(engine: Engine, action: Digest) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        let found: Option<Vec<u8>> = try state.action_results.get(action.hash)
+        if found is .Some(_) { state.summary.action_hits += 1 } else { state.summary.action_misses += 1 }
+        found
+    })
+}
+
+/// Saves the encoded `ActionResult` of `action`, replacing any earlier one.
+pub fn Engine.put_action_result(engine: Engine, action: Digest, move action_result: Vec<u8>) {
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        let _ = state.action_results.insert(action.hash.clone(), move action_result)
+    })
+}
+
+pub fn Engine.has_blob(engine: Engine, digest: Digest) -> bool {
+    digest.is_empty() || std.sync.Shared.with_mutex(engine.state, { state => state.has_blob(digest) })
+}
+
+/// Returns the local file holding a non-empty blob, or `None` if the cache does not have it.
+/// The caller states how many bytes it will read, for the run summary.
+pub fn Engine.locate_blob(engine: Engine, digest: Digest, read_size: u64) -> Option<str> {
+    let found: bool = std.sync.Shared.with_mutex(engine.state, { mut state =>
+        if !state.has_blob(digest) {
+            state.summary.blob_misses += 1
+            return false
+        }
+        state.summary.blob_hits += 1
+        state.summary.bytes_read += read_size
+        true
+    })
+    if found { .Some(engine.blob_path(digest)) } else { .None }
+}
+
+/// Starts writing a blob to a new temporary file.
+pub fn Engine.begin_upload(engine: Engine, digest: Digest) -> BlobUpload needs { std.sys.Fs } fails { UploadError } {
+    let upload_id: u64 = std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.uploads_started += 1
+        state.uploads_started
+    })
+    let path: str = "${engine.blob_path(digest)}.${engine.run_id}.${upload_id}.upload"
+    append_to_file(path, []) catch { error => fail disk_error(error) }
+    BlobUpload { digest: digest.clone(), path, hasher: std.crypto.Sha256.new(), written: 0 }
+}
+
+/// Bytes received so far.
+pub fn BlobUpload.written(upload: BlobUpload) -> u64 {
+    upload.written
+}
+
+pub fn BlobUpload.append(mut upload: BlobUpload, bytes: [u8]) needs { std.sys.Fs } fails { UploadError } {
+    if bytes.len() > upload.digest.size - upload.written {
+        fail UploadError.DigestMismatch
+    }
+    append_to_file(upload.path, bytes) catch { error => fail disk_error(error) }
+    upload.hasher.update(bytes)
+    upload.written += bytes.len()
+}
+
+/// Deletes the partial file of an upload that will not be finished.
+pub fn BlobUpload.discard(upload: BlobUpload) needs { std.sys.Fs } {
+    std.sys.Fs.remove(upload.path) ?? ()
+}
+
+/// Checks the uploaded bytes against the digest and makes the blob readable, or discards them.
+pub fn Engine.finish_upload(engine: Engine, mut upload: BlobUpload) needs { std.sys.Fs } fails { UploadError } {
+    errdefer upload.discard()
+    if upload.written != upload.digest.size || std.enc.hex_32(upload.hasher.finish()) != upload.digest.hash {
+        fail UploadError.DigestMismatch
+    }
+    if upload.digest.is_empty() {
+        upload.discard()
+        return
+    }
+    std.sys.Fs.rename(upload.path, engine.blob_path(upload.digest)) catch { error => fail disk_error(error) }
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        if !state.has_blob(upload.digest) {
+            state.staged_blobs.insert(upload.digest.hash.clone(), upload.digest.size)
+            state.summary.blobs_stored += 1
+            state.summary.bytes_stored += upload.digest.size
+        }
+    })
+}
+
+/// Ends the run and returns what happened during it. Callers must have stopped all other calls.
+pub fn Engine.flush(engine: Engine) -> RunSummary {
+    std.sync.Shared.with_mutex(engine.state, { state => state.summary })
+}
+
+priv fn Engine.blob_path(engine: Engine, digest: Digest) -> str {
+    std.path.join(engine.staging_dir, digest.hash)
+}
+
+priv fn EngineState.has_blob(state: EngineState, digest: Digest) -> bool {
+    let stored_size: Option<u64> = try state.staged_blobs.get(digest.hash)
+    stored_size == .Some(digest.size)
+}
+
+/// Appends to a file, creating it if necessary. Unlike `Fs.write`, this does not wait for the disk.
+priv fn append_to_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close(move file) ?? ()
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+priv fn disk_error(error: std.sys.IoError) -> UploadError {
+    UploadError.Disk { reason: "${std.text.show(error.kind)}: ${error.path}" }
+}

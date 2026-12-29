@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package package_cache.admin;
+
+// Controls a running `package-cache serve` process.
+service Admin {
+  // Refuses new RPCs, waits for running ones, saves new data and stops the server.
+  rpc Flush(FlushRequest) returns (FlushResponse);
+}
+
+message FlushRequest {}
+
+message FlushResponse {
+  bool ok = 1;
+  // One line describing what the server did since it started.
+  string summary = 2;
+  // Why saving failed. Empty when `ok` is true.
+  string error = 3;
+}

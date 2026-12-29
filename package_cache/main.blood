@@ -1,0 +1,86 @@
+/// Command line of `package-cache`.
+namespace package_cache
+
+priv const LOOPBACK_ADDRESS: u32 = 0x7f00_0001
+
+/// Remote cache for Buck2 builds.
+@derive(cli.Command)
+@cli.Command(name: "package-cache")
+priv enum Command {
+    @cli.Command(help: "Serve the cache on 127.0.0.1 until it is flushed or terminated")
+    Serve {
+        @cli.Command(help: "Port to listen on, opened once the cache is ready")
+        port: u16,
+        @cli.Command(help: "Directory for local copies of blobs")
+        work_dir: str,
+    },
+    @cli.Command(help: "Save new data, print a summary and stop the server")
+    Flush {
+        @cli.Command(help: "Port of the running server")
+        port: u16,
+    },
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let command: Command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(move usage) }
+        let failure: Option<str> = match command {
+            .Serve { port, work_dir } => serve(port, work_dir),
+            .Flush { port } => flush_server(port),
+        }
+        let .Some(reason) = failure else { return 0u8 }
+        std.sys.Stdio.eprintln("package-cache: ${reason}")
+        1u8
+    }
+}
+
+/// Serves until the process ends, or returns why it could not start.
+priv fn serve(port: u16, work_dir: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    let engine: Engine = Engine.open(work_dir) catch { error => return .Some("cannot use ${error.path}: ${std.text.show(error.kind)}") }
+    defer Engine.release(move engine)
+    let gate: CallGate = CallGate.new()
+    let address: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK_ADDRESS), port)
+    let options: std.sys.ListenOptions = std.sys.ListenOptions { backlog: SERVER_TASKS.to_i32() }
+    let listener: std.os.Fd = std.sys.Net.listen(address, options) catch { error => return .Some("cannot listen on port ${port}: ${std.text.show(error.kind)}") }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("package-cache: listening on 127.0.0.1:${port}")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..SERVER_TASKS {
+            tasks.push_linear(fork {
+                serve_connections(engine, gate, listener)
+                // The other tasks are blocked waiting for connections, so end the whole process.
+                std.sys.Process.exit(0)
+            })
+        }
+        for task in move tasks {
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    .None
+}
+
+/// Flushes the server on `port` and prints its summary, or returns why that failed.
+priv fn flush_server(port: u16) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.sys.Stdio } {
+    let response: package_cache.admin.FlushResponse = request_flush(port) catch {
+        status => return .Some("cannot flush the server on port ${port}: ${status.message}"),
+    }
+    if !response.ok {
+        return .Some("flush failed: ${response.error}")
+    }
+    std.sys.Stdio.write_out("${response.summary}\n") catch { error => return .Some("cannot print the summary: ${std.text.show(error.kind)}") }
+    .None
+}
+
+/// Waits without a time limit, because saving a large cache can take minutes.
+pub fn request_flush(port: u16) -> package_cache.admin.FlushResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let config: grpc.ChannelConfig = grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips().without_default_timeout()
+    let channel: grpc.Channel = grpc.Channel.open(move config)?
+    defer grpc.Channel.close(move channel)
+    let request: Vec<u8> = package_cache.admin.FlushRequest.encode(package_cache.admin.FlushRequest {})
+    let reply: grpc.UnaryReply = channel.unary(FLUSH_PATH, request.view_of(), grpc.CallOptions.default())?
+    package_cache.admin.FlushResponse.decode(reply.payload.view_of(), proto.Options.standard()) catch { _ => fail grpc.Status.internal("malformed reply") }
+}

@@ -1,0 +1,44 @@
+/// Tests for digests and the run summary.
+namespace package_cache
+
+test "Digest.parse_validHash_keepsHashAndSize" {
+    // Act: parse a well-formed digest.
+    let digest: Digest = Digest.parse(EMPTY_BLOB_HASH, 7)?
+
+    // Assert: both values are kept.
+    assert digest == Digest { hash: EMPTY_BLOB_HASH, size: 7 }
+}
+
+test "Digest.parse_unsafeOrInvalidValues_fails" {
+    // Arrange: a path, an uppercase hash and a short hash.
+    let hashes: Vec<str> = ["../../../../../../../../../../../../../../../../../../../etc/passwd", EMPTY_BLOB_HASH.replace("e", "E"), "abc"]
+
+    // Act and assert: every one of them is refused, and so is a negative size.
+    for hash in hashes {
+        assert (try Digest.parse(hash, 0)) is .Err(InvalidDigest {})
+    }
+    assert (try Digest.parse(EMPTY_BLOB_HASH, -1)) is .Err(InvalidDigest {})
+}
+
+test "Digest.isEmpty_emptyHashWithOtherSize_returnsFalse" {
+    // Arrange: the real empty blob, and its hash with a false size.
+    let empty: Digest = Digest { hash: EMPTY_BLOB_HASH, size: 0 }
+    let forged: Digest = Digest { hash: EMPTY_BLOB_HASH, size: 7 }
+
+    // Act and assert: only the real one is empty.
+    assert empty.is_empty()
+    assert !forged.is_empty()
+}
+
+test "RunSummary.format_returnsOneLine" {
+    // Arrange: a different number in every field.
+    let summary: RunSummary = RunSummary {
+        action_hits: 1, action_misses: 2, blob_hits: 3, blob_misses: 4, blobs_stored: 5, bytes_read: 6, bytes_stored: 7,
+    }
+
+    // Act: render it.
+    let text: str = summary.format()
+
+    // Assert: every number appears in its place.
+    assert text == "action results: 1 hits, 2 misses; blobs: 3 hits, 4 misses, 5 stored; bytes: 6 read, 7 stored"
+}

@@ -1,0 +1,274 @@
+/// Blocking gRPC server: each task serves one connection, and each connection one call at a time.
+///
+/// `grpc`'s own server runs handlers that must not block and cannot stream large replies, so this
+/// one uses only its wire helpers.
+namespace package_cache
+
+/// Connections served at once. More connections than this wait without being answered.
+pub const SERVER_TASKS: u64 = 72
+
+/// Largest request message. Batches of tiny blobs are mostly digests, so this exceeds the blob limit.
+pub const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024
+
+priv const IDLE_WAIT_NS: u64 = 3_600_000_000_000
+priv const CLOSE_WAIT_NS: u64 = 5_000_000_000
+priv const SEND_PART_BYTES: u64 = 256 * 1024
+priv const ACCEPT_RETRY_MS: i64 = 100
+
+/// Why [[serve_connection]] returned.
+@derive(Copy, std.Eq, std.Show)
+pub enum ConnectionEnd {
+    PeerClosed,
+    Flushed,
+}
+
+/// The peer closed the connection or cancelled the call, so no reply can be sent.
+@derive(Copy)
+pub struct PeerGone {}
+
+/// Accepts and serves connections one after another. Returns only after a flush.
+pub fn serve_connections(engine: Engine, gate: CallGate, listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        let .Some(peer) = move accepted else {
+            std.sys.Stdio.eprintln("package-cache: cannot accept a connection")
+            std.time.sleep(std.time.millis(ACCEPT_RETRY_MS))
+            continue
+        }
+        if serve_connection(engine, gate, move peer) is .Flushed {
+            return
+        }
+    }
+}
+
+/// Serves calls from one client until it disconnects or flushes the cache.
+pub fn serve_connection(engine: Engine, gate: CallGate, move peer: std.os.Fd) -> ConnectionEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let connection: Connection = Connection.accept(move peer) catch { PeerGone {} => return .PeerClosed }
+    defer Connection.close(move connection)
+    loop {
+        let flushed: bool = serve_next_call(engine, gate, mut connection) catch { PeerGone {} => return .PeerClosed }
+        if flushed {
+            return .Flushed
+        }
+    }
+}
+
+/// Serves one call and returns whether it was a flush.
+priv fn serve_next_call(engine: Engine, gate: CallGate, mut connection: Connection) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { PeerGone } {
+    let path: str = connection.receive_call() catch {
+        PeerGone {} => fail PeerGone {},
+        status => {
+            connection.finish_call(status)?
+            return false
+        },
+    }
+    let is_flush: bool = path == FLUSH_PATH
+    let may_start: bool = if is_flush { gate.close() } else { gate.enter() }
+    if !may_start {
+        connection.finish_call(grpc.Status.unavailable("the cache is shutting down"))?
+        return false
+    }
+    if is_flush {
+        // The server ends after a flush even if the client no longer waits for the reply.
+        answer_call(engine, mut connection, path) catch { PeerGone {} => std.sys.Stdio.eprintln("package-cache: the client left before the flush ended") }
+        connection.wait_for_close()
+        return true
+    }
+    defer gate.leave()
+    answer_call(engine, mut connection, path)?
+    false
+}
+
+priv fn answer_call(engine: Engine, mut connection: Connection, path: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { PeerGone } {
+    let status: grpc.Status = try {
+        handle_call(engine, mut connection, path)?
+        grpc.Status.ok()
+    } catch {
+        PeerGone {} => fail PeerGone {},
+        status => status,
+    }
+    connection.finish_call(status)?
+}
+
+/// Lets calls run until it is closed. Shared by all connections.
+pub struct CallGate {
+    priv closed: std.sync.Atomic<bool>
+    priv idle_slots: std.sync.Semaphore
+}
+
+pub fn CallGate.new() -> CallGate {
+    CallGate { closed: std.sync.Atomic.new(false), idle_slots: std.sync.Semaphore.new(SERVER_TASKS) }
+}
+
+/// Starts a call, or returns `false` once the gate is closed. Pair it with [[CallGate.leave]].
+pub fn CallGate.enter(gate: CallGate) -> bool {
+    !gate.closed.load(std.sync.Ordering.SeqCst) && gate.idle_slots.try_acquire_one()
+}
+
+pub fn CallGate.leave(gate: CallGate) {
+    gate.idle_slots.release(1)
+}
+
+/// Refuses new calls and waits until the running ones have left. Returns `false` at once if another
+/// caller has already closed the gate.
+pub fn CallGate.close(gate: CallGate) -> bool {
+    if gate.closed.swap(true, std.sync.Ordering.SeqCst) {
+        return false
+    }
+    gate.idle_slots.acquire(SERVER_TASKS)
+    true
+}
+
+/// One client connection and the call it is currently making.
+pub struct Connection {
+    priv socket: http.H2Socket
+    /// Zero between calls.
+    priv call_id: u32 = 0
+    priv request_ended: bool = true
+    priv headers_sent: bool = false
+    priv deframer: grpc.Deframer
+    priv requests: Vec<Vec<u8>> = []
+}
+
+priv fn Connection.accept(move peer: std.os.Fd) -> Connection needs { std.sys.Net, std.sys.Poll } fails { PeerGone } {
+    let config: http.H2Config = http.H2Config.streaming()
+    config.max_streams = 1
+    let socket: http.H2Socket = http.H2Socket.accept(move peer, config) catch { _ => fail PeerGone {} }
+    Connection { socket, deframer: new_deframer(.Identity) }
+}
+
+priv fn Connection.close(move connection: Connection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Connection { socket, .. } = move connection
+    http.H2Socket.close(move socket)
+}
+
+/// Waits for the next call and returns its method path.
+priv fn Connection.receive_call(mut connection: Connection) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PeerGone, grpc.Status } {
+    loop {
+        if connection.next_event(std.sys.Clock.now() + IDLE_WAIT_NS)? is .Some(.Headers { stream, headers, end_stream }) {
+            connection.call_id = stream
+            connection.request_ended = end_stream
+            connection.headers_sent = false
+            connection.requests = []
+            let head: grpc.RequestHead = grpc.parse_request_headers(headers)?
+            connection.deframer = new_deframer(head.encoding)
+            return head.path
+        }
+    }
+}
+
+/// Returns the next request message, or `None` after the client has sent all of them.
+pub fn Connection.next_request(mut connection: Connection) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PeerGone, grpc.Status } {
+    while connection.requests.is_empty() && !connection.request_ended {
+        connection.receive_part()?
+    }
+    if connection.requests.is_empty() {
+        connection.deframer.finish()?
+    }
+    try connection.requests.remove(0)
+}
+
+/// Sends one reply message, waiting whenever the client's flow-control window is full.
+pub fn Connection.send_reply(mut connection: Connection, reply: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PeerGone, grpc.Status } {
+    connection.send_headers()?
+    let limits: grpc.EnvelopeLimits = grpc.EnvelopeLimits { max_send_message_bytes: std.u32.MAX.to_u64() }
+    let framed: Vec<u8> = grpc.frame_message(reply, .Identity, limits)?
+    let sent: u64 = 0
+    while sent < framed.len() {
+        let window: i64 = connection.socket.send_credit(connection.call_id)
+        if window <= 0 {
+            connection.receive_part()?
+            continue
+        }
+        let part_size: u64 = std.num.min<u64>(std.num.min<u64>(window.to_u64(), SEND_PART_BYTES), framed.len() - sent)
+        connection.socket.send_data(connection.call_id, framed.view_of()[sent..sent + part_size], false) catch { _ => fail PeerGone {} }
+        connection.flush()?
+        sent += part_size
+    }
+}
+
+/// Ends the current call. A client still sending its request is told to stop.
+priv fn Connection.finish_call(mut connection: Connection, status: grpc.Status)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PeerGone } {
+    connection.send_headers()?
+    let trailers: Vec<http.H2Field> = grpc.response_trailers(status, grpc.Metadata.new())
+    connection.socket.send_trailers(connection.call_id, move trailers) catch { _ => fail PeerGone {} }
+    if !connection.request_ended {
+        connection.socket.reset(connection.call_id, http.H2Code.NoError)
+    }
+    connection.call_id = 0
+    connection.flush()?
+}
+
+/// Waits a few seconds for the client to close the connection. Closing first could discard a reply
+/// that the client has not read yet.
+priv fn Connection.wait_for_close(mut connection: Connection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + CLOSE_WAIT_NS
+    while std.sys.Clock.now() < deadline {
+        let _ = connection.next_event(deadline) catch { PeerGone {} => return }
+    }
+}
+
+/// Sends the response headers once per call.
+priv fn Connection.send_headers(mut connection: Connection) fails { PeerGone } {
+    if connection.headers_sent {
+        return
+    }
+    let headers: Vec<http.H2Field> = grpc.response_headers(.Identity, grpc.Metadata.new())
+    connection.socket.send_headers(connection.call_id, move headers, false) catch { _ => fail PeerGone {} }
+    connection.headers_sent = true
+}
+
+priv fn Connection.flush(mut connection: Connection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PeerGone } {
+    connection.socket.flush(std.sys.Clock.now() + IDLE_WAIT_NS) catch { _ => fail PeerGone {} }
+}
+
+/// Reads once from the client and applies what arrived to the current call.
+priv fn Connection.receive_part(mut connection: Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PeerGone, grpc.Status } {
+    let .Some(event) = connection.next_event(std.sys.Clock.now() + IDLE_WAIT_NS)? else { return }
+    match move event {
+        .Data { stream, bytes, end_stream } => {
+            if stream != connection.call_id {
+                return
+            }
+            connection.request_ended = end_stream
+            if !end_stream && !bytes.is_empty() {
+                connection.socket.release_stream_capacity(stream, bytes.len()) catch { _ => fail PeerGone {} }
+            }
+            connection.deframer.feed(bytes.view_of(), mut connection.requests)?
+        },
+        .Trailers { stream, .. } => if stream == connection.call_id { connection.request_ended = true },
+        .Reset { stream, .. } => if stream == connection.call_id { fail PeerGone {} },
+        _ => (),
+    }
+}
+
+/// Waits for data from the client. Returns `None` if it only changed connection state or did not come in time.
+priv fn Connection.next_event(mut connection: Connection, deadline: u64) -> Option<http.H2StreamEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PeerGone } {
+    let polled: http.H2Poll = connection.socket.poll_stream(deadline) catch {
+        http.H2Error { stream, .. } => {
+            // Another stream failed, such as a second call at the same time. The current call goes on.
+            if stream != 0 && stream != connection.call_id { return .None }
+            fail PeerGone {}
+        },
+        _ => fail PeerGone {},
+    }
+    match move polled {
+        .Event(event) => .Some(move event),
+        .Eof => fail PeerGone {},
+        _ => .None,
+    }
+}
+
+priv fn new_deframer(encoding: grpc.Compression) -> grpc.Deframer {
+    grpc.Deframer.new(encoding, grpc.EnvelopeLimits { max_recv_message_bytes: MAX_REQUEST_BYTES })
+}

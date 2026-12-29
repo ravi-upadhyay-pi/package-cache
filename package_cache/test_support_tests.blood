@@ -1,0 +1,24 @@
+/// Helpers shared by the tests.
+namespace package_cache
+
+/// Returns the digest that belongs to `bytes`.
+priv fn digest_of(bytes: [u8]) -> Digest {
+    Digest { hash: std.enc.hex_32(std.crypto.sha256(bytes)), size: bytes.len() }
+}
+
+priv fn to_proto(digest: Digest) -> build.bazel.remote.execution.v2.Digest {
+    build.bazel.remote.execution.v2.Digest { hash: digest.hash.clone(), size_bytes: digest.size.to_i64() }
+}
+
+priv fn upload_blob(engine: Engine, bytes: [u8]) -> Digest needs { std.sys.Fs } fails { UploadError } {
+    let digest: Digest = digest_of(bytes)
+    let upload: BlobUpload = engine.begin_upload(digest)?
+    upload.append(bytes)?
+    engine.finish_upload(mut upload)?
+    digest
+}
+
+/// Returns `size` bytes that differ from one position to the next.
+priv fn patterned_bytes(size: u64) -> Vec<u8> {
+    [((i * 31 + i / 251) % 256).to_u8() for i in 0..size]
+}
