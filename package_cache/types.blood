@@ -50,10 +50,16 @@ pub struct RunSummary {
     pub demand_unpacked_bytes: u64 = 0
     pub packs_in_use: u64 = 0
     pub packs_uploaded: u64 = 0
+    /// Small packs whose contents moved to other packs.
+    pub packs_combined: u64 = 0
     /// Packs dropped after validation, missing reads, or corruption.
     pub packs_evicted: u64 = 0
     /// Cumulative time spent waiting for on-demand pack validation across calls, rounded down from nanoseconds at flush.
     pub validation_ms: u64 = 0
+    /// Index and pack bytes downloaded during compaction.
+    pub compaction_bytes_downloaded: u64 = 0
+    /// Finalized pack bytes uploaded during compaction.
+    pub compaction_bytes_uploaded: u64 = 0
     pub index_bytes_loaded: u64 = 0
     pub index_bytes_saved: u64 = 0
     pub traffic: gha_store.StoreStats = gha_store.StoreStats {}
@@ -67,13 +73,14 @@ pub fn RunSummary.format(summary: RunSummary) -> str {
     let actions: str = "action results: ${summary.action_hits} hits, ${summary.action_misses} misses, ${summary.actions_skipped} not saved"
     let hits: str = "${summary.disk_hits} hits on disk, ${summary.network_hits} hits over network"
     let blobs: str = "blobs: $hits, ${summary.blob_misses} misses, ${summary.blobs_stored} stored"
-    let packs: str = "packs: ${summary.packs_in_use} in use, ${summary.packs_uploaded} uploaded, ${summary.packs_evicted} evicted"
+    let packs: str = "packs: ${summary.packs_in_use} in use, ${summary.packs_uploaded} uploaded, ${summary.packs_combined} combined, ${summary.packs_evicted} evicted"
     let requests: str = "requests: ${summary.traffic.metadata_calls} metadata, ${summary.traffic.range_calls} range"
     let bytes: str = "bytes: ${summary.bytes_served} served, ${summary.traffic.bytes_downloaded} downloaded, ${summary.traffic.bytes_uploaded} uploaded"
+    let compaction: str = "compaction: ${summary.compaction_bytes_downloaded} B down, ${summary.compaction_bytes_uploaded} B up"
     let index: str = "index: ${summary.index_bytes_loaded} B loaded, ${summary.index_bytes_saved} B saved"
     let util: str = format_chunk_util(summary.demand_requested_bytes, summary.demand_unpacked_bytes)
     let peak: str = if summary.peak_rss_bytes is .Some(rss) { "${rss} B" } else { "n/a" }
-    "$actions; $blobs; $packs; $requests; $bytes; $index; chunk util: $util; validation: ${summary.validation_ms} ms cumulative; startup: ${summary.startup_ms} ms; flush: ${summary.flush_ms} ms; peak rss: $peak"
+    "$actions; $blobs; $packs; $requests; $bytes; $compaction; $index; chunk util: $util; validation: ${summary.validation_ms} ms cumulative; startup: ${summary.startup_ms} ms; flush: ${summary.flush_ms} ms; peak rss: $peak"
 }
 
 priv fn format_chunk_util(requested: u64, unpacked: u64) -> str {

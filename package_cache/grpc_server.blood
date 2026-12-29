@@ -83,7 +83,7 @@ priv fn serve_next_call(engine: Engine, gate: CallGate, mut connection: Connecti
 }
 
 priv fn answer_call(engine: Engine, mut connection: Connection, path: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, http.Client } fails { PeerGone } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } fails { PeerGone } {
     let status: grpc.Status = try {
         handle_call(engine, mut connection, path)?
         grpc.Status.ok()

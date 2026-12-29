@@ -228,7 +228,7 @@ priv fn serve(sender: std.sync.Sink<(u16, http.ServerHandle)>) needs { FakeGha, 
 
 priv layer FakeExchange: http.Exchange needs { FakeGha, std.sys.Clock } {
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
-        let buffered: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: .Some(4 * 1024 * 1024) }
+        let buffered: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: .Some(32 * 1024 * 1024) }
         builder.add_with_plan(.Post, "/twirp/github.actions.results.api.v1.CacheService/{method}", SERVICE_ROUTE, buffered)?
         builder.add_with_plan(.Put, "/blob/{name}", BLOB_WRITE_ROUTE, buffered)?
         builder.add_with_plan(.Get, "/blob/{name}", BLOB_READ_ROUTE, http.BodyPlan.Discard)?

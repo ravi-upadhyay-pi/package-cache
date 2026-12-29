@@ -126,9 +126,9 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
   - `meta(key -> value)` — stores `saved_day` (UTC day `unix / 86400` of the last published snapshot) to gate usage-only index uploads globally to at most once per cache per UTC day. The 7-day TTL therefore tracks **persisted observations**, not every access: later same-day hits can be discarded every day indefinitely unless a structural change publishes an index.
   - `ac(action_id, action_hash -> data, last_used_unix)` — inline `action_result` bytes; loaded into memory ($0$ network calls on `GetActionResult`).
   - `action_blobs(action_id, blob_id)` (`WITHOUT ROWID`) — exact integer foreign-key edges from each `action_result` to every non-empty `blob` it needs (files, `Tree` itself, nested `Tree` files, `stdout`, and `stderr`). Required `pack_id`s are derived in memory via `cas.chunk_id -> chunks.pack_id`.
-  - `packs(pack_id -> size_bytes)` — active `pack`s (no pack TTL; pack liveness comes strictly from `action_blobs` reachability).
+  - `packs(pack_id -> size_bytes, no_gain_live_bytes, no_gain_merge_live)` — active `pack`s (no pack TTL; pack liveness comes strictly from `action_blobs` reachability). Nullable `no_gain_live_bytes` records the `est_live_bytes` at which a solo rewrite gave no benefit; nullable `no_gain_merge_live` records the `est_live_bytes` when a pack participated in a no-benefit multi-`pack` merge (without suppressing solo rewrites).
   - `chunks(chunk_id -> pack_id, offset, length, uncompressed_len)` — compressed byte slice and original uncompressed size of each `chunk` inside its `pack`. Preserving original `uncompressed_len` keeps holes in mixed `chunk`s valid across reloads and exposes dead bytes without extra columns.
-  - `cas(blob_id, blob_hash -> chunk_id, offset_in_chunk, length, package_dir)` — byte slice of each `blob` inside its `chunk`, plus its minimal `package_dir` placement hint so maintenance never needs remote `Tree` reads.
+  - `cas(blob_id, blob_hash -> chunk_id, offset_in_chunk, length, package_dir, observed)` — byte slice of each `blob` inside its `chunk`, its minimal `package_dir` placement hint so maintenance never needs remote `Tree` reads, and a sticky `observed` boolean (`0`/`1`).
 - **On-demand eviction validation (instead of validating the whole `index` at startup):**
   - Startup only downloads and decodes the `index` before binding the port.
   - Before `GetActionResult` returns a hit from the `index`, it derives that result's `pack_id`s from `action_blobs` in memory and validates only those `pack_id`s via `find_missing_packs`, outside all locks. Missing packs are evicted along with every `ac` row that references a removed `blob`; transient errors return `UNAVAILABLE`.
@@ -147,7 +147,7 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
     4. For each new `action_result`, resolve its non-empty `blob_hash`es from its already-decoded outputs. Skip any `action_result` if any referenced non-empty `blob_hash` is absent from `cas`.
     5. Prune `index` (always eligible on writable runs, independently of the daily usage gate): delete any `ac` row with `now - last_used_unix > 7 days`, then if total `ac` bytes still exceed $32\text{ MiB}$ uncompressed, evict lowest `last_used_unix` `ac` rows until $\le 32\text{ MiB}$. Perform exact reachability GC from surviving `action_blobs`: drop unreferenced `cas` rows (leaving holes in mixed `chunk`s while keeping `chunks.uncompressed_len`), drop wholly dead `chunk`s, and drop empty `pack`s. Dead bytes in dropped `chunk`s (`size_bytes - sum(surviving chunk.length)`) and holes in mixed `chunk`s (scaled from `live_uncomp / uncompressed_len`) remain visible after reload.
     6. Write fresh `index` with dense sorted `action_id`/`blob_id` values and upload via `save_index` only if the `index` changed structurally or usage was refreshed on a newer UTC day than `meta.saved_day`.
-- **Run summary:** Returned by `Admin.Flush` and printed once: `ac` hits/misses/not saved, `cas` disk/network hits/misses/stored, active/uploaded/evicted `pack` count, metadata API calls, `Range:` calls, bytes served/downloaded/uploaded (`bytes_uploaded` counts finalized uploads only), compressed `index` bytes loaded/saved, demand `chunk` utilization (unique full uncompressed `blob`s touched from demand-unpacked `chunk`s divided by bytes unpacked for demand reads; internal `Tree` and `flush` reads are excluded), cumulative validation wait time across calls (accumulated in nanoseconds, converted once at `flush`), startup/`flush` durations, and peak RSS (`std.perf.peak_rss_bytes()` when available).
+- **Run summary:** Returned by `Admin.Flush` and printed once: `ac` hits/misses/not saved, `cas` disk/network hits/misses/stored, active/uploaded/combined/evicted `pack` count, metadata API calls, `Range:` calls, bytes served/downloaded/uploaded (`bytes_uploaded` counts finalized uploads only), compaction bytes downloaded/uploaded (including zero-benefit attempts; excluded from demand utilization), compressed `index` bytes loaded/saved, demand `chunk` utilization (unique full uncompressed `blob`s touched from demand-unpacked `chunk`s divided by bytes unpacked for demand reads; internal `Tree` and `compaction` reads are excluded), cumulative validation wait time across calls (accumulated in nanoseconds, converted once at `flush`), startup/`flush` durations, and peak RSS (`std.perf.peak_rss_bytes()` when available).
 
 ---
 
@@ -180,23 +180,30 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 
 ---
 
-### Stage 5 — Small-`pack` `compaction` *(solves P6)*
+### Stage 5 — Dead-Space-Reclaiming & Small-`pack` `compaction` *(solves P6)*
 
-**Problem:** Incremental `main` pushes append small `pack`s ($< 8\text{ MiB}$), growing the live `pack` count (and startup `find_missing_packs` call count) and retaining outputs of pruned `action_result`s inside mixed `pack`s until 7-day eviction.
+**Problem:** Incremental `main` pushes append small `pack`s ($< 8\text{ MiB}$), growing the live `pack` count, and pruning `action_result`s leaves wholly dead `chunk`s and holes inside mixed `chunk`s.
 
 **Solution:**
-- At `flush` (after Stage 2 `index` pruning), if $> 8$ `pack`s have `size_bytes` $< 8\text{ MiB}$, run **`compaction`**:
-  1. Walk every surviving `action_result` in `index` (expanding `output_directories` `Tree` `blob`s via Stage 4's parser, plus `stdout_digest` and `stderr_digest`) to form the live set $L$ of referenced `blob_hash`es. If any `Tree` or `action_result` cannot be read/decoded, abort `compaction` safely without dropping data.
-  2. Download each `blob` $\in L$ from those $> 8$ small `pack`s; drop `blob`s $\notin L$ (outputs of pruned `action_result`s, failed-action orphans, duplicates).
-  3. Repack live `blob`s into $\le 32\text{ MiB}$ `pack`s, upload via `put_pack`, rewrite affected `ac.pack_ids` to the new `PackId`s, and delete the old small `pack`s from `packs`, `chunks`, and `cas`.
+- At `flush` (after Stage 2 exact index GC, independently of the daily usage gate):
+  - For each `pack`, derive `transfer_bytes` (sum of surviving `chunk.length`), `est_live_bytes` (sum of overflow-safe `chunk.length * live_uncomp / uncompressed_len`, floored so real holes keep `est_dead_bytes >= 1`), and `est_dead_bytes = size_bytes - est_live_bytes`. Wholly dead `chunk`s were already removed by GC and are never downloaded.
+  - Eligible `pack`s have `0 < transfer_bytes <= 32 MiB` and either `size_bytes < 8 MiB` or `est_dead_bytes > 0`.
+  - Sort eligible `pack`s once with fresh merge candidates first: clean-backlog mode (`dirty_count == 0`) uses `(is_fresh_merge DESC, transfer_bytes ASC, est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC)` so a high-transfer low-live `pack` cannot block feasible clean-backlog pairs; dirty-seeded fills retain `(is_fresh_merge DESC, est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC)`. Because `est_live_bytes <= transfer_bytes` per `pack`, bounding `transfer_bytes <= 32 MiB` bounds estimated live bytes too. A dirty `pack` is solo-eligible unless `no_gain_live_bytes` is `Some(prev)` with `est_live_bytes >= prev`. If any solo-eligible dirty `pack` exists, seed the batch with `Clock.now() % dirty_count` so transient failures cannot monopolize selection across runs; otherwise run only when clean small `pack`s exceed 8.
+  - Multi-`pack` batches require at least one fresh merge candidate (`no_gain_merge_live` is `None` or `est_live_bytes < prev`) so unchanged failed merges never reform; the fill loop breaks before marked candidates if none is fresh, leaving a solo-eligible dirty seed to run solo.
+  - Marked no-gain `pack`s remain eligible to be absorbed in multi-`pack` merges with fresh candidates and become solo-eligible again automatically once more bytes die (`est_live_bytes < prev`).
+  - Add more eligible `pack`s from the same sorted list while `selected <= 16` and `transfer_bytes <= 32 MiB`.
+  - Collect live `blob`s strictly from the in-memory `index` (`action_blobs`, `cas.package_dir`, `cas.observed`) — **zero remote `Tree` reads**.
+  - Compress and verify outputs before uploading: if any draft exceeds `32 MiB` or draft count exceeds input count (rejecting `1 -> 2`), treat as deterministic no-benefit (`.None`). A single-`pack` rewrite commits only if `output_bytes < old_size_bytes` (otherwise records `no_gain_live_bytes` once); multi-`pack` merges commit if `drafts.len() < selected.len() || output_bytes < old_size_bytes` (otherwise records `no_gain_merge_live` on participants without marking solo rewrites).
+  - Upload via `put_pack` and call `replace_packs` (preserving `package_dir` and `observed`; `action_blobs` stays valid without rewriting `ac`). A `put_pack` or read failure during compaction aborts only compaction and leaves the old `pack`s intact so the rest of `flush` still succeeds.
+  - Limits: dirty `pack`s whose live surviving `chunk`s exceed `32 MiB` are skipped; a solo dirty `pack` whose rewrite does not shrink bytes (or expands past `32 MiB`) saves `no_gain_live_bytes` once and stops retrying solo until more bytes die or a fresh multi-`pack` merge absorbs it; fully live `>= 8 MiB` `pack`s are untouched.
 
 ---
 
-### Stage 6 — Read-Order Sorting in `compaction`
+### Stage 6 — Observed-Blob Separation in `compaction`
 
-**Problem:** `compaction` mixes frequently-read `blob`s with never-read `blob`s in the same `chunk`.
+**Problem:** `compaction` mixes read `blob`s with never-read `blob`s in the same `chunk`.
 
-**Solution:** Record `(hit_count, read_seq)` per `cas` row (incrementing `hit_count` and assigning a monotonic `read_seq` on `BatchReadBlobs` / `ByteStream.Read` hits). During Stage 5 `compaction`, pack `hit_count > 0` `blob`s sorted by `(size >= chunk_size_threshold, read_seq, blob_hash)`, and pack `hit_count == 0` `blob`s separately using Stage 4's sort.
+**Solution:** Record a sticky `observed` boolean per `cas` row (indexed-only, writable runs when already publishing, never affects liveness). During Stage 5 `compaction`, pack `observed` `blob`s separately from unobserved `blob`s, using Stage 4's package/action order within both groups.
 
 ---
 

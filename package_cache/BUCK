@@ -121,5 +121,5 @@ blood_lint_fix(
         grants = _GRANTS,
         deps = _TEST_DEPS,
     )
-    for name in ["action_outputs", "chunk_plan", "engine", "engine_remote", "grpc_server", "index", "main", "reapi_service", "types"]
+    for name in ["action_outputs", "chunk_plan", "compaction", "engine", "engine_remote", "grpc_server", "index", "main", "reapi_service", "types"]
 ]

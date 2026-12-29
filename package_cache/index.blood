@@ -4,12 +4,14 @@ namespace package_cache
 priv const DAY_SECONDS: i64 = 86_400
 priv const MAX_IDLE_SECONDS: i64 = 7 * DAY_SECONDS
 priv const MAX_ACTION_RESULT_BYTES: u64 = 32 * 1024 * 1024
+/// Packs below this size are worth combining.
+priv const SMALL_PACK_BYTES: u64 = 8 * 1024 * 1024
 priv const MAX_DATABASE_BYTES: u64 = 1024 * 1024 * 1024
 priv const SCHEMA: str = """
 PRAGMA journal_mode = DELETE;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE ac (action_id INTEGER PRIMARY KEY, action_hash TEXT NOT NULL UNIQUE, data BLOB NOT NULL, last_used_unix INTEGER NOT NULL);
-CREATE TABLE packs (pack_id TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL);
+CREATE TABLE packs (pack_id TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, no_gain_live_bytes INTEGER, no_gain_merge_live INTEGER);
 CREATE TABLE chunks (
     chunk_id INTEGER PRIMARY KEY,
     pack_id TEXT NOT NULL,
@@ -23,7 +25,8 @@ CREATE TABLE cas (
     chunk_id INTEGER NOT NULL,
     offset_in_chunk INTEGER NOT NULL,
     length INTEGER NOT NULL,
-    package_dir TEXT NOT NULL
+    package_dir TEXT NOT NULL,
+    observed INTEGER NOT NULL
 );
 CREATE TABLE action_blobs (
     action_id INTEGER NOT NULL,
@@ -62,6 +65,21 @@ pub struct ActionEntry {
 @derive(Copy, std.Eq, std.Show)
 pub struct PackEntry {
     pub size_bytes: u64
+    /// Estimated live bytes at which a solo rewrite gave no benefit, or `None` if unset.
+    pub no_gain_live_bytes: Option<u64> = .None
+    /// Estimated live bytes at which this pack last participated in a no-benefit multi-pack merge, or `None` if unset.
+    pub no_gain_merge_live: Option<u64> = .None
+}
+
+/// Estimated live and dead compressed bytes of a pack, derived from surviving chunks and blobs.
+@derive(Copy, std.Eq, std.Show)
+pub struct PackSpace {
+    pub size_bytes: u64
+    pub transfer_bytes: u64
+    pub est_live_bytes: u64
+    pub est_dead_bytes: u64
+    pub no_gain_live_bytes: Option<u64> = .None
+    pub no_gain_merge_live: Option<u64> = .None
 }
 
 /// A compressed byte range of a pack.
@@ -74,13 +92,22 @@ pub struct ChunkEntry {
     pub blob_hashes: Vec<str>
 }
 
-/// A byte range of an uncompressed chunk, plus its minimal placement hint.
+/// A byte range of an uncompressed chunk, plus its placement hint and read observation flag.
 @derive(std.Eq, std.Show)
 pub struct BlobEntry {
     pub chunk_id: ChunkId
     pub offset_in_chunk: u64
     pub length: u64
     pub package_dir: str
+    pub observed: bool = false
+}
+
+/// A pack that is in the store, but not yet in the index.
+@derive(std.Eq, std.Show)
+pub struct UploadedPack {
+    pub pack_id: gha_store.PackId
+    pub size_bytes: u64
+    pub chunks: Vec<PackedChunk>
 }
 
 @derive(std.Eq, std.Show)
@@ -139,25 +166,115 @@ pub fn Index.packs_for_blobs(index: Index, blob_hashes: [str]) -> Option<Vec<gha
     .Some(pack_ids.items())
 }
 
-/// Adds an uploaded pack with all its chunks, blobs, and `package_dir` placement hints.
-pub fn Index.add_pack(mut index: Index, pack_id: gha_store.PackId, draft: PackDraft, package_dirs: Map<str, str>) {
-    index.packs.insert(pack_id.clone(), PackEntry { size_bytes: draft.bytes.len() })
+/// Adds a pack with all its chunks, blobs, and `package_dir` placement hints. Blobs already in the index keep their
+/// `observed` flag and existing `package_dir` when `package_dirs` omits them.
+pub fn Index.add_pack(mut index: Index, pack: UploadedPack, package_dirs: Map<str, str>) {
+    index.packs.insert(pack.pack_id.clone(), PackEntry { size_bytes: pack.size_bytes })
     let next_id: i64 = 1
     for chunk_id in index.chunks.keys_view() {
         next_id = std.num.max<i64>(next_id, chunk_id.value + 1)
     }
-    for chunk in draft.chunks {
+    for chunk in pack.chunks {
         index.chunks.insert(ChunkId { value: next_id }, ChunkEntry {
-            pack_id: pack_id.clone(), offset: chunk.offset, length: chunk.length, uncompressed_len: chunk.uncompressed_len, blob_hashes: [],
+            pack_id: pack.pack_id.clone(), offset: chunk.offset, length: chunk.length, uncompressed_len: chunk.uncompressed_len, blob_hashes: [],
         })
         let offset_in_chunk: u64 = 0
         for blob in chunk.blobs {
-            let package_dir: str = package_dirs.lookup(blob.hash) ?? UNKNOWN_PACKAGE_DIR
-            index.add_blob(blob.hash, BlobEntry { chunk_id: ChunkId { value: next_id }, offset_in_chunk, length: blob.size, package_dir })
+            let existing: Option<BlobEntry> = index.blobs.lookup(blob.hash)
+            let observed: bool = existing is .Some(entry) && entry.observed
+            let package_dir: str = package_dirs.lookup(blob.hash) ?? if existing is .Some(entry) { entry.package_dir.clone() } else { UNKNOWN_PACKAGE_DIR }
+            index.add_blob(blob.hash, BlobEntry { chunk_id: ChunkId { value: next_id }, offset_in_chunk, length: blob.size, package_dir, observed })
             offset_in_chunk += blob.size
         }
         next_id += 1
     }
+}
+
+/// Replaces `old` packs with `new` packs holding their live blobs, preserving `observed` and `package_dir`.
+/// Action references stay valid automatically because they point to blobs rather than packs.
+pub fn Index.replace_packs(mut index: Index, old: Set<gha_store.PackId>, new: [UploadedPack]) {
+    let old_chunks: Vec<ChunkId> = index.find_chunks(old)
+    for pack_id in old.items_view() {
+        let _ = index.packs.remove(pack_id)
+    }
+    for pack in new {
+        index.add_pack(pack, Map.new())
+    }
+    let _ = index.remove_chunks(old_chunks.view_of())
+}
+
+/// Marks an indexed blob as having been read. Does nothing if the index does not have it.
+pub fn Index.record_read(mut index: Index, blob_hash: str) {
+    let entry: BlobEntry = index.blobs.lookup(blob_hash) ?? return
+    if entry.observed {
+        return
+    }
+    entry.observed = true
+    index.blobs.insert(blob_hash.clone(), move entry)
+}
+
+/// Records that rewriting `pack_id` alone gave no benefit at `live_bytes`, skipping solo retries until more bytes die.
+pub fn Index.mark_pack_no_gain(mut index: Index, pack_id: gha_store.PackId, live_bytes: u64) -> bool {
+    let entry: PackEntry = index.packs.lookup(pack_id) ?? return false
+    if entry.no_gain_live_bytes == .Some(live_bytes) {
+        return false
+    }
+    entry.no_gain_live_bytes = .Some(live_bytes)
+    index.packs.insert(pack_id.clone(), entry)
+    true
+}
+
+/// Records that each pack in `pack_live` participated in a no-benefit multi-pack merge without marking solo rewrites.
+pub fn Index.mark_packs_merge_no_gain(mut index: Index, pack_live: Map<gha_store.PackId, u64>) -> bool {
+    let changed: bool = false
+    for pack_id in pack_live.keys_view() {
+        let entry: PackEntry = index.packs.lookup(pack_id) ?? continue
+        let .Some(live_bytes) = pack_live.lookup(pack_id) else { continue }
+        if entry.no_gain_merge_live != .Some(live_bytes) {
+            entry.no_gain_merge_live = .Some(live_bytes)
+            index.packs.insert(pack_id.clone(), entry)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Returns live/dead compressed byte estimates for every pack in a single pass over chunks.
+pub fn Index.all_pack_spaces(index: Index) -> Map<gha_store.PackId, PackSpace> {
+    let spaces: Map<gha_store.PackId, PackSpace> = Map.new()
+    for pack_id in index.packs.keys_view() {
+        let .Some(pack) = index.packs.get_view(pack_id) else { continue }
+        spaces.insert(pack_id.clone(), PackSpace {
+            size_bytes: pack.size_bytes,
+            transfer_bytes: 0,
+            est_live_bytes: 0,
+            est_dead_bytes: pack.size_bytes,
+            no_gain_live_bytes: pack.no_gain_live_bytes,
+            no_gain_merge_live: pack.no_gain_merge_live,
+        })
+    }
+    for chunk_id in index.chunks.keys_view() {
+        let .Some(chunk) = index.chunks.get_view(chunk_id) else { continue }
+        let .Some(space) = spaces.lookup(chunk.pack_id) else { continue }
+        let live_uncomp: u64 = 0
+        for blob_hash in chunk.blob_hashes {
+            if index.blobs.get_view(blob_hash) is .Some(entry) && entry.chunk_id == chunk_id {
+                live_uncomp += entry.length
+            }
+        }
+        let transfer_bytes: u64 = space.transfer_bytes + chunk.length
+        let est_live_bytes: u64 = space.est_live_bytes + est_live_chunk_bytes(chunk.length, live_uncomp, chunk.uncompressed_len)
+        let est_dead_bytes: u64 = if est_live_bytes >= space.size_bytes { 0 } else { space.size_bytes - est_live_bytes }
+        spaces.insert(chunk.pack_id.clone(), PackSpace {
+            size_bytes: space.size_bytes,
+            transfer_bytes,
+            est_live_bytes,
+            est_dead_bytes,
+            no_gain_live_bytes: space.no_gain_live_bytes,
+            no_gain_merge_live: space.no_gain_merge_live,
+        })
+    }
+    spaces
 }
 
 /// Whether usage-only changes should trigger a snapshot on the UTC day of `now_unix`.
@@ -200,20 +317,7 @@ pub fn Index.evict_packs(mut index: Index, missing: Set<gha_store.PackId>) {
     for pack_id in missing.items_view() {
         let _ = index.packs.remove(pack_id)
     }
-    let removed_blobs: Set<str> = Set.new()
-    for chunk_id in index.chunks.keys() {
-        let chunk: ChunkEntry = index.chunks.lookup(chunk_id) ?? continue
-        if !missing.contains(chunk.pack_id) {
-            continue
-        }
-        for blob_hash in chunk.blob_hashes {
-            if index.blobs.get_view(blob_hash) is .Some(entry) && entry.chunk_id == chunk_id {
-                let _ = index.blobs.remove(blob_hash)
-                let _ = removed_blobs.insert(blob_hash.clone())
-            }
-        }
-        let _ = index.chunks.remove(chunk_id)
-    }
+    let removed_blobs: Set<str> = index.remove_chunks(index.find_chunks(missing).view_of())
     for action_hash in index.action_results.keys() {
         let entry: ActionEntry = index.action_results.lookup(action_hash) ?? continue
         if entry.blob_hashes.any({ hash => removed_blobs.contains(hash) }) {
@@ -305,6 +409,56 @@ priv struct ActionAge {
     priv size: u64
 }
 
+priv fn Index.find_chunks(index: Index, pack_ids: Set<gha_store.PackId>) -> Vec<ChunkId> {
+    let found: Vec<ChunkId> = []
+    for chunk_id in index.chunks.keys_view() {
+        if index.chunks.get_view(chunk_id) is .Some(chunk) && pack_ids.contains(chunk.pack_id) {
+            found.push(chunk_id)
+        }
+    }
+    found
+}
+
+/// Removes chunks and their blobs, skipping blobs that have already moved to another chunk. Returns removed blob hashes.
+priv fn Index.remove_chunks(mut index: Index, chunk_ids: [ChunkId]) -> Set<str> {
+    let removed: Set<str> = Set.new()
+    for chunk_id in chunk_ids {
+        let chunk: ChunkEntry = index.chunks.remove(chunk_id) ?? continue
+        for blob_hash in chunk.blob_hashes {
+            if index.blobs.get_view(blob_hash) is .Some(entry) && entry.chunk_id == chunk_id {
+                let _ = index.blobs.remove(blob_hash)
+                let _ = removed.insert(blob_hash.clone())
+            }
+        }
+    }
+    removed
+}
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
+priv fn est_live_chunk_bytes(compressed: u64, live_uncomp: u64, total_uncomp: u64) -> u64 {
+    if live_uncomp == 0 || total_uncomp == 0 || compressed == 0 {
+        return 0
+    }
+    if live_uncomp >= total_uncomp {
+        return compressed
+    }
+    let numerator: u64 = compressed
+    let denominator: u64 = total_uncomp
+    while numerator > 18_446_744_073_709_551_615u64 / live_uncomp {
+        numerator /= 2
+        denominator /= 2
+    }
+    if denominator == 0 {
+        return 0
+    }
+    let scaled: u64 = numerator * live_uncomp / denominator
+    if scaled >= compressed { compressed - 1 } else { scaled }
+}
+
 priv fn Index.add_blob(mut index: Index, blob_hash: str, entry: BlobEntry) {
     let chunk: ChunkEntry = index.chunks.remove(entry.chunk_id) ?? return
     chunk.blob_hashes.push(blob_hash.clone())
@@ -320,9 +474,13 @@ priv fn read_index(mut database: bsqlite.Database) -> Index needs { std.sys.Fs }
             index.saved_day = size_at(meta, row, 1)?.to_i64()
         }
     }
-    let packs: bsqlite.RowSet = query(mut database, "SELECT pack_id, size_bytes FROM packs")?
+    let packs: bsqlite.RowSet = query(mut database, "SELECT pack_id, size_bytes, no_gain_live_bytes, no_gain_merge_live FROM packs")?
     for row in 0..packs.len() {
-        index.packs.insert(gha_store.PackId { value: text_at(packs, row, 0)? }, PackEntry { size_bytes: size_at(packs, row, 1)? })
+        index.packs.insert(gha_store.PackId { value: text_at(packs, row, 0)? }, PackEntry {
+            size_bytes: size_at(packs, row, 1)?,
+            no_gain_live_bytes: optional_size_at(packs, row, 2)?,
+            no_gain_merge_live: optional_size_at(packs, row, 3)?,
+        })
     }
     let chunks: bsqlite.RowSet = query(mut database, "SELECT chunk_id, pack_id, offset, length, uncompressed_len FROM chunks ORDER BY pack_id, offset")?
     let prev_pack: Option<gha_store.PackId> = .None
@@ -356,18 +514,23 @@ priv fn read_index(mut database: bsqlite.Database) -> Index needs { std.sys.Fs }
 }
 
 priv fn read_blobs(mut database: bsqlite.Database, mut index: Index) -> Map<i64, str> needs { std.sys.Fs } fails { IndexError } {
-    let rows: bsqlite.RowSet = query(mut database, "SELECT blob_id, blob_hash, chunk_id, offset_in_chunk, length, package_dir FROM cas ORDER BY chunk_id, offset_in_chunk")?
+    let rows: bsqlite.RowSet = query(mut database, "SELECT blob_id, blob_hash, chunk_id, offset_in_chunk, length, package_dir, observed FROM cas ORDER BY chunk_id, offset_in_chunk")?
     let blob_ids: Map<i64, str> = Map.new()
     let prev_chunk: Option<ChunkId> = .None
     let prev_end: u64 = 0
     for row in 0..rows.len() {
         let blob_id: i64 = integer_at(rows, row, 0)?
         let blob_hash: str = text_at(rows, row, 1)?
+        let observed_int: i64 = integer_at(rows, row, 6)?
+        if observed_int != 0 && observed_int != 1 {
+            fail unexpected_value()
+        }
         let entry: BlobEntry = BlobEntry {
             chunk_id: ChunkId { value: integer_at(rows, row, 2)? },
             offset_in_chunk: size_at(rows, row, 3)?,
             length: size_at(rows, row, 4)?,
             package_dir: text_at(rows, row, 5)?,
+            observed: observed_int == 1,
         }
         let uncompressed_len: u64 = if index.chunks.get_view(entry.chunk_id) is .Some(chunk) { chunk.uncompressed_len } else {
             fail IndexError.Database { detail: "a blob belongs to an unknown chunk" }
@@ -421,7 +584,9 @@ priv fn write_index(index: Index, database_path: str) needs { std.sys.Fs } fails
     }
     for pack_id in index.packs.keys_view() {
         let entry: PackEntry = index.packs.lookup(pack_id) ?? continue
-        insert(mut database, "INSERT INTO packs VALUES (?, ?)", [.text(pack_id.value), .Int(entry.size_bytes.to_i64())])?
+        insert(mut database, "INSERT INTO packs VALUES (?, ?, ?, ?)", [
+            .text(pack_id.value), .Int(entry.size_bytes.to_i64()), optional_size_val(entry.no_gain_live_bytes), optional_size_val(entry.no_gain_merge_live),
+        ])?
     }
     for chunk_id in index.chunks.keys_view() {
         let entry: ChunkEntry = index.chunks.lookup(chunk_id) ?? continue
@@ -436,9 +601,10 @@ priv fn write_index(index: Index, database_path: str) needs { std.sys.Fs } fails
         let blob_hash: str = blob_hashes[position].clone()
         let entry: BlobEntry = index.blobs.lookup(blob_hash) ?? continue
         let blob_id: i64 = (position + 1).to_i64()
+        let observed: i64 = if entry.observed { 1 } else { 0 }
         blob_ids.insert(blob_hash.clone(), blob_id)
-        insert(mut database, "INSERT INTO cas VALUES (?, ?, ?, ?, ?, ?)", [
-            .Int(blob_id), .text(blob_hash), .Int(entry.chunk_id.value), .Int(entry.offset_in_chunk.to_i64()), .Int(entry.length.to_i64()), .text(entry.package_dir),
+        insert(mut database, "INSERT INTO cas VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            .Int(blob_id), .text(blob_hash), .Int(entry.chunk_id.value), .Int(entry.offset_in_chunk.to_i64()), .Int(entry.length.to_i64()), .text(entry.package_dir), .Int(observed),
         ])?
     }
     let action_hashes: Vec<str> = index.action_results.keys()
@@ -484,6 +650,18 @@ priv fn size_at(rows: bsqlite.RowSet, row: u64, column: u64) -> u64 fails { Inde
         fail unexpected_value()
     }
     value.to_u64()
+}
+
+priv fn optional_size_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<u64> fails { IndexError } {
+    match rows.cell(row, column) {
+        .Some(.Null) => .None,
+        .Some(.Int(value)) => if value < 0 { fail unexpected_value() } else { .Some(value.to_u64()) },
+        _ => fail unexpected_value(),
+    }
+}
+
+priv fn optional_size_val(value: Option<u64>) -> bsqlite.OwnedVal {
+    if value is .Some(number) { .Int(number.to_i64()) } else { .Null }
 }
 
 priv fn unexpected_value() -> IndexError {

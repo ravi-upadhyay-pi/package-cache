@@ -94,3 +94,18 @@ priv fn has_blob(engine: Engine, digest: Digest) -> bool {
         digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || fetched == .Some(digest.size) || state.index.locate(digest).is_some()
     })
 }
+
+priv fn read(engine: Engine, digest: Digest) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError, std.sys.IoError } {
+    let .Some(path) = engine.locate_blob(digest, digest.size)? else { fail ReadError.Unavailable { reason: "blob ${digest.hash} is missing" } }
+    std.sys.Fs.read(path)?
+}
+
+priv fn saved_index(store: gha_store.GhaStore, directory: str) -> Index
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { gha_store.StoreError, IndexError } {
+    let .Some(bytes) = store.load_index()? else { fail IndexError.Database { detail: "no index was saved" } }
+    Index.decode(bytes.view_of(), "${directory}/saved")?
+}
+
+priv fn pack_keys() -> Vec<str> needs { fake_gha.FakeGha } {
+    [key.clone() for key in fake_gha.FakeGha.keys() if key.starts_with("ci-pack-")]
+}

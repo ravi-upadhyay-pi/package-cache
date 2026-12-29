@@ -7,11 +7,13 @@ pub const CHUNK_SIZE_THRESHOLD: u64 = MAX_BATCH_BYTES
 /// Largest pack after compression, unless a single chunk is larger.
 pub const PACK_SIZE_THRESHOLD: u64 = 32 * 1024 * 1024
 
-/// A new blob and where it comes from.
+/// A blob to pack and where it comes from.
 @derive(std.Eq, std.Show)
 pub struct PlannedBlob {
     pub digest: Digest
     pub origin: BlobOrigin
+    /// Whether clients have read this blob in an earlier run.
+    pub observed: bool = false
 }
 
 /// The action that produced a blob, and its package.
@@ -42,16 +44,28 @@ pub struct PackedChunk {
 @derive(Copy, std.Eq, std.Show)
 pub struct CorruptChunk {}
 
-/// Groups blobs into chunks. Neighbors come from the same package, and small blobs of one action share a chunk if they fit.
-pub fn plan_chunks(move blobs: Vec<PlannedBlob>) -> Vec<Vec<Digest>>
+/// Groups blobs into chunks. Blobs that were read come first and never share a chunk with the others; within both
+/// groups, neighbors come from the same package and small blobs of one action share a chunk if they fit.
+pub fn plan_chunks(blobs: [PlannedBlob]) -> Vec<Vec<Digest>>
     ensures { chunks => chunks.is_empty() == blobs.is_empty() } {
-    blobs.sort_by({ a, b => compare_blobs(a, b) })
+    let observed_blobs: Vec<PlannedBlob> = [blob.clone() for blob in blobs if blob.observed]
+    let unobserved_blobs: Vec<PlannedBlob> = [blob.clone() for blob in blobs if !blob.observed]
+    observed_blobs.sort_by({ a, b => compare_origins(a, b) })
+    unobserved_blobs.sort_by({ a, b => compare_origins(a, b) })
+    let chunks: Vec<Vec<Digest>> = fill_chunks(observed_blobs.view_of())
+    chunks.append_move(fill_chunks(unobserved_blobs.view_of()))
+    chunks
+}
+
+/// Puts blobs into chunks in the given order, keeping small actions together when they fit.
+priv fn fill_chunks(blobs: [PlannedBlob]) -> Vec<Vec<Digest>>
+    ensures { chunks => chunks.is_empty() == blobs.is_empty() } {
     let chunks: Vec<Vec<Digest>> = []
     let current: Vec<Digest> = []
     let current_bytes: u64 = 0
     for position in 0..blobs.len() {
         let size: u64 = blobs[position].digest.size
-        let needed: u64 = if starts_action(blobs.view_of(), position) { small_action_bytes(blobs.view_of(), position) } else { size }
+        let needed: u64 = if starts_action(blobs, position) { small_action_bytes(blobs, position) } else { size }
         if current_bytes > 0 && (is_large(blobs[position]) || current_bytes + needed >= CHUNK_SIZE_THRESHOLD) {
             chunks.push(std.mem.replace(mut current, []))
             current_bytes = 0
@@ -93,7 +107,7 @@ pub fn PackDraft.append(mut draft: PackDraft, compressed: [u8], move blobs: Vec<
 }
 
 /// Small blobs come first, so that a large one never separates the small blobs of a package.
-priv fn compare_blobs(a: PlannedBlob, b: PlannedBlob) -> std.Ordering {
+priv fn compare_origins(a: PlannedBlob, b: PlannedBlob) -> std.Ordering {
     is_large(a).cmp(is_large(b))
         .then(a.origin.package_dir.cmp(b.origin.package_dir))
         .then(a.origin.action_id.cmp(b.origin.action_id))

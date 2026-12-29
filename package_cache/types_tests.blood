@@ -36,7 +36,8 @@ test "RunSummary.format_returnsOneLine" {
     let summary: RunSummary = RunSummary {
         action_hits: 1, action_misses: 2, actions_skipped: 3, disk_hits: 4, network_hits: 5, blob_misses: 6, blobs_stored: 7,
         bytes_served: 8, demand_requested_bytes: 19, demand_unpacked_bytes: 38, packs_in_use: 9, packs_uploaded: 10,
-        packs_evicted: 16, validation_ms: 17, index_bytes_loaded: 18, index_bytes_saved: 20, traffic, startup_ms: 21,
+        packs_combined: 23, packs_evicted: 16, validation_ms: 17, compaction_bytes_downloaded: 24,
+        compaction_bytes_uploaded: 25, index_bytes_loaded: 18, index_bytes_saved: 20, traffic, startup_ms: 21,
         flush_ms: 15, peak_rss_bytes: .Some(22),
     }
 
@@ -47,9 +48,10 @@ test "RunSummary.format_returnsOneLine" {
     assert parts == [
         "action results: 1 hits, 2 misses, 3 not saved",
         "blobs: 4 hits on disk, 5 hits over network, 6 misses, 7 stored",
-        "packs: 9 in use, 10 uploaded, 16 evicted",
+        "packs: 9 in use, 10 uploaded, 23 combined, 16 evicted",
         "requests: 11 metadata, 12 range",
         "bytes: 8 served, 13 downloaded, 14 uploaded",
+        "compaction: 24 B down, 25 B up",
         "index: 18 B loaded, 20 B saved",
         "chunk util: 50% (19/38 B)",
         "validation: 17 ms cumulative",

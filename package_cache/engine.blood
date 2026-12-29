@@ -1,6 +1,13 @@
 /// Keeps action results and blobs for one run, and shares them between runs through a [[gha_store.GhaStore]].
 namespace package_cache
 
+/// More clean small packs than this are combined.
+priv const MAX_SMALL_PACKS: u64 = 8
+/// Most packs combined in one flush.
+priv const MAX_COMPACTION_PACKS: u64 = 16
+/// Compressed bytes transferred (surviving chunks) and estimated live compressed bytes allowed per compaction pass.
+priv const MAX_COMPACTION_INPUT_BYTES: u64 = PACK_SIZE_THRESHOLD
+
 /// The cache of one run, shared by all connections. Must be given back with [[Engine.release]].
 pub struct Engine {
     priv work_dir: str
@@ -195,6 +202,7 @@ pub fn Engine.locate_blob(engine: Engine, digest: Digest, read_size: u64) -> Opt
             state.fetched_blobs.insert(digest.hash.clone(), FetchedBlobState { size: entry.size, from_demand_chunk: true, requested: true })
             state.summary.demand_requested_bytes += entry.size
         }
+        state.index.record_read(digest.hash)
     })
     path
 }
@@ -250,7 +258,7 @@ pub fn Engine.finish_upload(engine: Engine, mut upload: BlobUpload) needs { std.
 
 /// Ends the run: saves what is new, if this cache may be saved, and returns what happened during the run. Callers must
 /// have stopped all other calls.
-pub fn Engine.flush(engine: Engine) -> RunSummary needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+pub fn Engine.flush(engine: Engine) -> RunSummary needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { FlushError } {
     let started_ns: u64 = std.sys.Clock.now()
     let now_unix: i64 = unix_now()
     if engine.remote is .Some(remote) && remote.writable && remote.index_loaded {
@@ -441,8 +449,9 @@ priv enum OutputError {
     Read { error: ReadError },
 }
 
-/// Uploads the new blobs in packs, runs pruning independently of the usage gate, and publishes an index only when needed.
-priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+/// Uploads new blobs in packs, runs exact GC and bounded dead-space compaction independently of the usage gate, and
+/// publishes an index only when needed.
+priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { FlushError } {
     let actions: Vec<NewAction> = engine.read_new_actions()?
     if !actions.is_empty() {
         let packs_to_check: Vec<gha_store.PackId> = std.sync.Shared.with_mutex(engine.state, { state => state.save_candidate_packs(actions.view_of()) })
@@ -452,9 +461,28 @@ priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) ne
         for blob in planned {
             package_dirs.insert(blob.digest.hash.clone(), blob.origin.package_dir.clone())
         }
-        engine.upload_blobs(store, plan_chunks(planned), package_dirs)?
+        let packs: Vec<UploadedPack> = engine.upload_blobs(store, planned.view_of())?
+        std.sync.Shared.with_mutex(engine.state, { mut state =>
+            if !packs.is_empty() {
+                state.structural_changed = true
+            }
+            for pack in packs {
+                state.index.add_pack(pack, package_dirs)
+            }
+            for action in actions {
+                state.save_action_result(action, now_unix)
+            }
+        })
     }
-    let snapshot: Option<(i64, Vec<u8>)> = engine.finish_index(actions.view_of(), now_unix) catch { error => fail FlushError { reason: "cannot write the index: ${std.text.show(error)}" } }
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        if state.index.prune(now_unix) {
+            state.structural_changed = true
+        }
+    })
+    engine.combine_packs(store) catch {
+        error => std.sys.Stdio.eprintln("package-cache: packs were not compacted: ${error.reason}"),
+    }
+    let snapshot: Option<(i64, Vec<u8>)> = engine.finish_index(now_unix) catch { error => fail FlushError { reason: "cannot write the index: ${std.text.show(error)}" } }
     let .Some((previous_day, index_bytes)) = snapshot else { return }
     store.save_index(index_bytes.view_of()) catch { error => {
         std.sync.Shared.with_mutex(engine.state, { mut state => state.index.saved_day = previous_day })
@@ -463,16 +491,9 @@ priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) ne
     std.sync.Shared.with_mutex(engine.state, { mut state => state.summary.index_bytes_saved = index_bytes.len() })
 }
 
-/// Adds the new action results to the index, drops what is too old or unreachable, and encodes the index if it should be published.
-priv fn Engine.finish_index(engine: Engine, actions: [NewAction], now_unix: i64) -> Option<(i64, Vec<u8>)> needs { std.sys.Fs } fails { IndexError } {
+priv fn Engine.finish_index(engine: Engine, now_unix: i64) -> Option<(i64, Vec<u8>)> needs { std.sys.Fs } fails { IndexError } {
     let database_path: str = database_path(engine.work_dir, engine.run_id)
     let encoded: Result<Option<(i64, Vec<u8>)>, IndexError> = std.sync.Shared.with_mutex(engine.state, { mut state =>
-        for action in actions {
-            state.save_action_result(action, now_unix)
-        }
-        if state.index.prune(now_unix) {
-            state.structural_changed = true
-        }
         if !state.should_publish(now_unix) {
             return .Ok(.None)
         }
@@ -481,6 +502,66 @@ priv fn Engine.finish_index(engine: Engine, actions: [NewAction], now_unix: i64)
         try { .Some((previous_day, state.index.encode(database_path)?)) }
     })
     encoded?
+}
+
+@derive(std.Eq)
+priv struct CompactionBatch {
+    priv pack_ids: Set<gha_store.PackId>
+    priv pack_live: Map<gha_store.PackId, u64>
+    priv old_size_bytes: u64
+    /// Estimated live bytes of the selected solo pack (used to record confirmed solo no-gain).
+    priv solo_live_bytes: Option<u64>
+}
+
+priv struct CompactionCandidate {
+    priv pack_id: gha_store.PackId
+    priv space: PackSpace
+}
+
+/// Rewrites dirty or small packs into tighter ones using only in-memory index metadata (zero remote `Tree` reads).
+/// Records confirmed solo or multi-pack no-gain once so unchanged batches stop retrying, and leaves old packs intact on failure.
+priv fn Engine.combine_packs(engine: Engine, store: gha_store.GhaStore)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let seed: u64 = std.sys.Clock.now()
+    let .Some(batch) = std.sync.Shared.with_mutex(engine.state, { state => select_compaction_batch(state.index.all_pack_spaces(), seed) }) else {
+        return
+    }
+    let before: gha_store.StoreStats = store.stats()
+    let outcome: Result<(), FlushError> = try {
+        let blobs: Vec<PlannedBlob> = std.sync.Shared.with_mutex(engine.state, { state => state.find_compaction_blobs(batch.pack_ids) })
+        if plan_compaction_packs(engine, blobs.view_of(), batch.pack_ids.len(), batch.old_size_bytes)? is .Some(drafts) {
+            let packs: Vec<UploadedPack> = []
+            for draft in drafts {
+                packs.push(engine.upload_pack(store, draft)?)
+            }
+            std.sync.Shared.with_mutex(engine.state, { mut state =>
+                state.index.replace_packs(batch.pack_ids, packs.view_of())
+                state.summary.packs_combined = batch.pack_ids.len()
+                state.structural_changed = true
+            })
+        } else if batch.pack_ids.len() == 1 {
+            if batch.solo_live_bytes is .Some(live_bytes) {
+                let only_id: gha_store.PackId = batch.pack_ids.items()[0].clone()
+                std.sync.Shared.with_mutex(engine.state, { mut state =>
+                    if state.index.mark_pack_no_gain(only_id, live_bytes) {
+                        state.structural_changed = true
+                    }
+                })
+            }
+        } else {
+            std.sync.Shared.with_mutex(engine.state, { mut state =>
+                if state.index.mark_packs_merge_no_gain(batch.pack_live) {
+                    state.structural_changed = true
+                }
+            })
+        }
+    }
+    let after: gha_store.StoreStats = store.stats()
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.summary.compaction_bytes_downloaded = after.bytes_downloaded - before.bytes_downloaded
+        state.summary.compaction_bytes_uploaded = after.bytes_uploaded - before.bytes_uploaded
+    })
+    outcome?
 }
 
 /// Returns this run's action results in a fixed order, so that equal builds produce equal packs.
@@ -524,6 +605,11 @@ priv fn Engine.read_stored_blob(engine: Engine, digest: Digest) -> Vec<u8> needs
     std.sys.Fs.read(found) catch { error => fail OutputError.Read { error: ReadError.Disk { reason: io_error_text(error) } } }
 }
 
+/// Reads a stored blob for compaction, mapping errors into [[FlushError]].
+priv fn Engine.read_blob(engine: Engine, digest: Digest) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    engine.read_stored_blob(digest) catch { error => fail FlushError { reason: output_error_text(error) } }
+}
+
 /// Returns the uploaded blobs that a complete new action refers to and the index lacks.
 priv fn Engine.find_new_blobs(engine: Engine, actions: [NewAction]) -> Vec<PlannedBlob> {
     std.sync.Shared.with_mutex(engine.state, { state =>
@@ -552,29 +638,72 @@ priv fn Engine.find_new_blobs(engine: Engine, actions: [NewAction]) -> Vec<Plann
     })
 }
 
-/// Uploads chunks in as few packs as their size limit allows, holding one pack in memory at a time.
-priv fn Engine.upload_blobs(engine: Engine, store: gha_store.GhaStore, chunks: Vec<Vec<Digest>>, package_dirs: Map<str, str>)
+/// Uploads blobs in as few packs as their size limit allows, holding one pack in memory at a time. The index does not
+/// change.
+priv fn Engine.upload_blobs(engine: Engine, store: gha_store.GhaStore, planned: [PlannedBlob]) -> Vec<UploadedPack>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let packs: Vec<UploadedPack> = []
     let draft: PackDraft = PackDraft {}
-    for blobs in chunks {
-        let bytes: Vec<u8> = []
-        for blob in blobs {
-            let part: Vec<u8> = std.sys.Fs.read(engine.staging_path(blob.hash)) catch { error => fail FlushError { reason: "cannot read a blob: ${io_error_text(error)}" } }
-            bytes.append_move(move part)
+    for blobs in plan_chunks(planned) {
+        let compressed: Vec<u8> = engine.compress_chunk_blobs(blobs.view_of())?
+        if push_chunk(mut draft, compressed.view_of(), blobs.clone()) is .Some(full) {
+            packs.push(engine.upload_pack(store, full)?)
         }
-        let compressed: Vec<u8> = compress_chunk(bytes.view_of())
-        if !draft.has_room_for(compressed.len()) {
-            engine.upload_pack(store, draft, package_dirs)?
-            draft = PackDraft {}
-        }
-        draft.append(compressed.view_of(), blobs.clone())
     }
     if !draft.chunks.is_empty() {
-        engine.upload_pack(store, draft, package_dirs)?
+        packs.push(engine.upload_pack(store, draft)?)
     }
+    packs
 }
 
-priv fn Engine.upload_pack(engine: Engine, store: gha_store.GhaStore, draft: PackDraft, package_dirs: Map<str, str>)
+/// Builds bounded compaction drafts before any upload. Returns `None` when rewriting would bring zero benefit or expand pack count.
+priv fn plan_compaction_packs(engine: Engine, planned: [PlannedBlob], input_pack_count: u64, old_size_bytes: u64) -> Option<Vec<PackDraft>>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let drafts: Vec<PackDraft> = []
+    let draft: PackDraft = PackDraft {}
+    for blobs in plan_chunks(planned) {
+        let compressed: Vec<u8> = engine.compress_chunk_blobs(blobs.view_of())?
+        if push_chunk(mut draft, compressed.view_of(), blobs.clone()) is .Some(full) {
+            drafts.push(move full)
+        }
+    }
+    if !draft.chunks.is_empty() {
+        drafts.push(move draft)
+    }
+    if drafts.len() > input_pack_count {
+        return .None
+    }
+    let output_bytes: u64 = 0
+    for item in drafts {
+        if item.bytes.len() > PACK_SIZE_THRESHOLD {
+            return .None
+        }
+        output_bytes = saturating_add(output_bytes, item.bytes.len())
+    }
+    let shrinks_bytes: bool = output_bytes < old_size_bytes
+    if input_pack_count <= 1 {
+        return if shrinks_bytes { .Some(drafts) } else { .None }
+    }
+    if drafts.len() < input_pack_count || shrinks_bytes { .Some(drafts) } else { .None }
+}
+
+/// Appends a compressed chunk to `draft`, returning the completed previous draft if a new one had to start.
+priv fn push_chunk(mut draft: PackDraft, compressed: [u8], move blobs: Vec<Digest>) -> Option<PackDraft> {
+    let completed: Option<PackDraft> = if draft.has_room_for(compressed.len()) { .None } else { .Some(std.mem.replace(mut draft, PackDraft {})) }
+    draft.append(compressed, blobs)
+    completed
+}
+
+priv fn Engine.compress_chunk_blobs(engine: Engine, blobs: [Digest]) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    let bytes: Vec<u8> = []
+    for blob in blobs {
+        bytes.append_move(engine.read_blob(blob)?)
+    }
+    compress_chunk(bytes.view_of())
+}
+
+priv fn Engine.upload_pack(engine: Engine, store: gha_store.GhaStore, draft: PackDraft) -> UploadedPack
     needs { http.Client, std.sys.Clock } fails { FlushError } {
     let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(draft.bytes.view_of())) }
     let created: bool = store.put_pack(pack_id, draft.bytes.view_of()) catch { error => fail pack_error(error) }
@@ -585,11 +714,8 @@ priv fn Engine.upload_pack(engine: Engine, store: gha_store.GhaStore, draft: Pac
             fail FlushError { reason: "pack ${pack_id.value} is reserved but was never uploaded" }
         }
     }
-    std.sync.Shared.with_mutex(engine.state, { mut state =>
-        state.index.add_pack(pack_id, draft, package_dirs)
-        state.structural_changed = true
-        if created { state.summary.packs_uploaded += 1 }
-    })
+    std.sync.Shared.with_mutex(engine.state, { mut state => if created { state.summary.packs_uploaded += 1 } })
+    UploadedPack { pack_id, size_bytes: draft.bytes.len(), chunks: draft.chunks.clone() }
 }
 
 priv fn Engine.local_path(engine: Engine, digest: Digest) -> Option<str> {
@@ -728,6 +854,134 @@ priv fn EngineState.save_action_result(mut state: EngineState, action: NewAction
     }
 }
 
+/// Single-sorts eligible packs with fresh merge candidates first, then `transfer_bytes ASC` only in clean-backlog mode
+/// (`dirty_count == 0`) so high-transfer low-live packs cannot block feasible clean pairs; dirty-seeded fills retain
+/// `est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC`. Both modes enforce `transfer_bytes <= 32 MiB`.
+priv fn select_compaction_batch(spaces: Map<gha_store.PackId, PackSpace>, seed: u64) -> Option<CompactionBatch> {
+    let eligible: Vec<CompactionCandidate> = []
+    let dirty_count: u64 = 0
+    let small_count: u64 = 0
+    for pack_id in spaces.keys_view() {
+        let .Some(space) = spaces.lookup(pack_id) else { continue }
+        if space.transfer_bytes == 0 || space.transfer_bytes > MAX_COMPACTION_INPUT_BYTES {
+            continue
+        }
+        let is_small: bool = space.size_bytes < SMALL_PACK_BYTES
+        let is_dirty: bool = space.est_dead_bytes > 0
+        if is_small { small_count += 1 }
+        if is_solo_dirty(space) { dirty_count += 1 }
+        if is_small || is_dirty {
+            eligible.push(CompactionCandidate { pack_id: pack_id.clone(), space })
+        }
+    }
+    if dirty_count == 0 && small_count <= MAX_SMALL_PACKS {
+        return .None
+    }
+    let clean_only: bool = dirty_count == 0
+    eligible.sort_by({ a, b =>
+        let by_transfer: std.Ordering = if clean_only { a.space.transfer_bytes.cmp(b.space.transfer_bytes) } else { .Equal }
+        is_fresh_merge(b.space).cmp(is_fresh_merge(a.space))
+            .then(by_transfer)
+            .then(a.space.est_live_bytes.cmp(b.space.est_live_bytes))
+            .then(b.space.est_dead_bytes.cmp(a.space.est_dead_bytes))
+            .then(a.pack_id.value.cmp(b.pack_id.value))
+    })
+    let selected: Set<gha_store.PackId> = Set.new()
+    let pack_live: Map<gha_store.PackId, u64> = Map.new()
+    let transfer_bytes: u64 = 0
+    let old_size_bytes: u64 = 0
+    let solo_live_bytes: Option<u64> = .None
+    let any_fresh: bool = false
+    if dirty_count > 0 {
+        let target: u64 = seed % dirty_count
+        let seen_dirty: u64 = 0
+        for candidate in eligible {
+            if !is_solo_dirty(candidate.space) {
+                continue
+            }
+            if seen_dirty == target {
+                let _ = selected.insert(candidate.pack_id.clone())
+                pack_live.insert(candidate.pack_id.clone(), candidate.space.est_live_bytes)
+                transfer_bytes = candidate.space.transfer_bytes
+                old_size_bytes = candidate.space.size_bytes
+                solo_live_bytes = .Some(candidate.space.est_live_bytes)
+                any_fresh = is_fresh_merge(candidate.space)
+                break
+            }
+            seen_dirty += 1
+        }
+    }
+    for candidate in eligible {
+        if selected.len() >= MAX_COMPACTION_PACKS {
+            break
+        }
+        if selected.contains(candidate.pack_id) {
+            continue
+        }
+        if !any_fresh && !is_fresh_merge(candidate.space) {
+            break
+        }
+        // `est_live_bytes <= transfer_bytes` holds per pack, so bounding transfers bounds estimated live bytes too.
+        let .Some(next_transfer) = add_within(transfer_bytes, candidate.space.transfer_bytes, MAX_COMPACTION_INPUT_BYTES) else { continue }
+        let _ = selected.insert(candidate.pack_id.clone())
+        pack_live.insert(candidate.pack_id.clone(), candidate.space.est_live_bytes)
+        transfer_bytes = next_transfer
+        old_size_bytes = saturating_add(old_size_bytes, candidate.space.size_bytes)
+        if is_fresh_merge(candidate.space) { any_fresh = true }
+    }
+    if dirty_count == 0 && selected.len() < 2 {
+        return .None
+    }
+    .Some(CompactionBatch { pack_ids: selected, pack_live, old_size_bytes, solo_live_bytes })
+}
+
+priv fn is_below_marker(live_bytes: u64, marker: Option<u64>) -> bool {
+    match marker {
+        .None => true,
+        .Some(previous) => live_bytes < previous,
+    }
+}
+
+priv fn is_solo_dirty(space: PackSpace) -> bool {
+    space.est_dead_bytes > 0 && is_below_marker(space.est_live_bytes, space.no_gain_live_bytes)
+}
+
+priv fn is_fresh_merge(space: PackSpace) -> bool {
+    is_below_marker(space.est_live_bytes, space.no_gain_merge_live)
+}
+
+/// Collects live blobs inside `pack_ids` strictly from the in-memory index (`action_blobs`, `package_dir`, `observed`).
+priv fn EngineState.find_compaction_blobs(state: EngineState, pack_ids: Set<gha_store.PackId>) -> Vec<PlannedBlob> {
+    let hashes: Vec<str> = state.index.action_results.keys()
+    hashes.sort()
+    let seen: Set<str> = Set.new()
+    let blobs: Vec<PlannedBlob> = []
+    let action_id: u64 = 0
+    for action_hash in hashes {
+        action_id += 1
+        let .Some(action) = state.index.action_results.get_view(action_hash) else { continue }
+        for blob_hash in action.blob_hashes {
+            if !seen.insert(blob_hash.clone()) {
+                continue
+            }
+            let .Some(entry) = state.index.blobs.get_view(blob_hash) else { continue }
+            let .Some(chunk) = state.index.chunks.get_view(entry.chunk_id) else { continue }
+            if pack_ids.contains(chunk.pack_id) {
+                blobs.push(PlannedBlob {
+                    digest: Digest { hash: blob_hash.clone(), size: entry.length },
+                    origin: BlobOrigin { package_dir: entry.package_dir.clone(), action_id },
+                    observed: entry.observed,
+                })
+            }
+        }
+    }
+    blobs
+}
+
+priv fn add_within(a: u64, b: u64, limit: u64) -> Option<u64> {
+    if a > limit || b > limit - a { .None } else { .Some(a + b) }
+}
+
 /// Appends to a file, creating it if necessary. Unlike `Fs.write`, this does not wait for the disk.
 priv fn append_to_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
@@ -753,6 +1007,13 @@ priv fn pack_error(error: gha_store.StoreError) -> FlushError {
 
 priv fn io_error_text(error: std.sys.IoError) -> str {
     "${std.text.show(error.kind)}: ${error.path}"
+}
+
+priv fn output_error_text(error: OutputError) -> str {
+    match error {
+        .Unreadable { reason } | .Missing { reason } => reason.clone(),
+        .Read { error: read_error } => read_error_text(read_error),
+    }
 }
 
 priv fn read_error_text(error: ReadError) -> str {

@@ -7,7 +7,7 @@ priv const READ_PART_BYTES: u64 = 256 * 1024
 
 /// Answers one call. The caller sends the final status.
 pub fn handle_call(engine: Engine, mut connection: Connection, path: str)
-    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { PeerGone, grpc.Status } {
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { PeerGone, grpc.Status } {
     let request: Vec<u8> = connection.next_request()? ?? fail grpc.Status.invalid_argument("the request has no message")
     let reply: Vec<u8> = match path {
         "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities" => get_capabilities(engine.is_writable()),
@@ -96,7 +96,7 @@ pub fn batch_update_blobs(engine: Engine, request: [u8]) -> Vec<u8> needs { std.
     build.bazel.remote.execution.v2.BatchUpdateBlobsResponse.encode(reply)
 }
 
-pub fn flush(engine: Engine) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+pub fn flush(engine: Engine) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     package_cache.admin.FlushResponse.encode(match try engine.flush() {
         .Ok(summary) => package_cache.admin.FlushResponse { ok: true, summary: summary.format() },
         .Err(error) => package_cache.admin.FlushResponse { error: error.reason.clone() },
