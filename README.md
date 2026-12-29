@@ -6,6 +6,19 @@ By default it keeps everything on local disk for as long as the server runs. In 
 
 Supported platforms: Linux x64, Linux arm64 and macOS arm64.
 
+## Install
+
+Every change on `main` is published as one rolling release:
+
+```sh
+curl -fsSL --retry 3 https://github.com/ravi-upadhyay-pi/package-cache/releases/download/package-cache-latest/package-cache-linux-x64.gz | gunzip > package-cache
+chmod +x package-cache
+```
+
+The other files are `package-cache-linux-arm64.gz` and `package-cache-darwin-arm64.gz`. `SHA256SUMS.txt` in the same release lists the checksums of all three.
+
+The Linux binaries need Ubuntu 24.04 or newer (glibc 2.39+).
+
 ## Usage
 
 Start the server:

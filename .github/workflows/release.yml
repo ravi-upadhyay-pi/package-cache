@@ -1,0 +1,49 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: release-${{ github.ref }}
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        # The Linux binaries need at least the glibc of the machine that builds them, so its version is fixed.
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x64 }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { runner: macos-15, platform: darwin-arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+        with:
+          cache-key-prefix: buck2-re-release
+      - run: cp "$(buck2 build //package_cache:package_cache --show-full-simple-output)" package-cache
+      - run: ./package-cache --help
+      - run: gzip -9 -n -c package-cache > package-cache-${{ matrix.platform }}.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-cache-${{ matrix.platform }}
+          path: package-cache-${{ matrix.platform }}.gz
+          if-no-files-found: error
+  # A manual run on another branch only builds.
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-cache-*
+          merge-multiple: true
+          path: dist
+      - run: release/publish.sh dist
+        env:
+          GH_TOKEN: ${{ github.token }}
