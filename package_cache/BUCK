@@ -7,15 +7,19 @@ _SRCS = [
     "reapi_service.blood",
 ]
 
+_GHA_STORE_CAPS = ["Clock", "Fs", "Net", "Process", "Random", "Scheduler"]
 _LIB_CAPS = ["Clock", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio"]
 _CAPS = ["Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio"]
 
-_GRANTS = [
-    'Grant { via: ["grpc", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }',
+_HTTP_GRANTS = [
     'Grant { via: ["http", "schedule"], caps: [.Clock] }',
     'Grant { via: ["http", "tls"], caps: [.Fs] }',
     'Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }',
 ]
+
+_GRANTS = [
+    'Grant { via: ["grpc", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }',
+] + _HTTP_GRANTS
 
 _DEPS = [
     "//proto:schemas_blood_proto",
@@ -23,6 +27,37 @@ _DEPS = [
     "@rules_blood//pkgs:http",
     "@rules_blood//pkgs:proto",
 ]
+
+_GHA_STORE_DEPS = ["@rules_blood//pkgs:http"]
+
+blood_library(
+    name = "gha_store",
+    srcs = ["gha_store.blood"],
+    caps = _GHA_STORE_CAPS,
+    deps = _GHA_STORE_DEPS,
+)
+
+blood_lint(
+    name = "gha_store_lint",
+    package_name = "gha_store",
+    srcs = ["gha_store.blood"],
+    caps = _GHA_STORE_CAPS,
+    grants = _HTTP_GRANTS,
+    deps = _GHA_STORE_DEPS,
+)
+
+blood_test(
+    name = "gha_store_test",
+    package_name = "gha_store",
+    srcs = [
+        "gha_store.blood",
+        "fake_gha_tests.blood",
+        "gha_store_tests.blood",
+    ],
+    caps = _GHA_STORE_CAPS,
+    grants = _HTTP_GRANTS,
+    deps = _GHA_STORE_DEPS,
+)
 
 blood_library(
     name = "package_cache_lib",

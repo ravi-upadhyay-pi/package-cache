@@ -1,0 +1,443 @@
+/// Stores immutable packs and index snapshots in the GitHub Actions cache (v2).
+///
+/// GitHub's cache service only hands out signed URLs. The bytes go directly to and from Azure Blob Storage.
+namespace gha_store
+
+priv const SERVICE_PATH: str = "twirp/github.actions.results.api.v1.CacheService"
+priv const DEFAULT_LIMITS: UploadLimits = UploadLimits { single_request: 32 * 1024 * 1024, block: 16 * 1024 * 1024 }
+priv const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_REPLY_BYTES: u64 = 64 * 1024
+priv const LOOKUP_WORKERS: u64 = 8
+priv const MAX_ATTEMPTS: u64 = 4
+priv const RETRY_DELAY_MS: u64 = 250
+priv const RATE_LIMIT_DELAY_MS: u64 = 1_000
+priv const MAX_RETRY_AFTER_SECONDS: u64 = 60
+priv const BLOB_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, total_ms: 300_000, idle_ms: 60_000 }
+
+/// Where the cache service is and which entries belong to this cache. Holds a secret, so it cannot be printed.
+pub struct GhaStoreConfig {
+    /// `ACTIONS_RESULTS_URL` of the job.
+    pub results_url: str
+    /// `ACTIONS_RUNTIME_TOKEN` of the job.
+    pub runtime_token: str
+    pub key_prefix: str
+    /// Entries written with another salt are never found.
+    pub version_salt: str
+    pub run_id: str
+}
+
+/// Names one immutable pack.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct PackId {
+    pub value: str
+}
+
+/// Why a remote operation failed. The text never contains the runtime token or a signed URL's query.
+@derive(std.Eq, std.Show)
+pub enum StoreError {
+    /// The network or the service failed for now, also after retries.
+    Unavailable { detail: str },
+    /// The service refused the request, so repeating it is pointless.
+    Rejected { detail: str },
+}
+
+/// Traffic so far. Every attempt of a repeated request counts.
+@derive(Copy, std.Eq, std.Show)
+pub struct StoreStats {
+    /// Requests to GitHub's cache service.
+    pub metadata_calls: u64 = 0
+    /// Responses with status 429.
+    pub rate_limited: u64 = 0
+    pub range_calls: u64 = 0
+    /// Index and pack bytes received.
+    pub bytes_downloaded: u64 = 0
+    /// Index and pack bytes of finished uploads.
+    pub bytes_uploaded: u64 = 0
+}
+
+/// Client for one cache. Any number of tasks may use it at once. Must be given back with [[GhaStore.release]].
+pub struct GhaStore {
+    priv config: GhaStoreConfig
+    priv version: str
+    priv state: std.sync.Shared<std.sync.Mutex<StoreState>>
+    priv url_lookups: std.sync.SingleFlight<str, Option<str>, StoreError>
+    priv lookup_slots: std.sync.Shared<std.sync.Semaphore>
+}
+
+priv struct StoreState {
+    /// Signed download URL of each pack that was looked up.
+    priv signed_urls: Map<str, str> = Map.new()
+    priv stats: StoreStats = StoreStats {}
+}
+
+/// Payload sizes at which an upload is split.
+@derive(Copy)
+priv struct UploadLimits {
+    priv single_request: u64
+    priv block: u64
+}
+
+/// Which counter a request belongs to.
+@derive(Copy, std.Eq)
+priv enum RequestPurpose { Metadata, Range, Other }
+
+@derive(std.Json)
+priv struct LookupRequest { key: str, restore_keys: Vec<str>, version: str }
+
+@derive(std.Json)
+priv struct LookupReply {
+    ok: bool = false,
+    @std.Json(alias: "signedDownloadUrl") signed_download_url: str = "",
+}
+
+@derive(std.Json)
+priv struct ReserveRequest { key: str, version: str }
+
+@derive(std.Json)
+priv struct ReserveReply {
+    ok: bool = false,
+    @std.Json(alias: "signedUploadUrl") signed_upload_url: str = "",
+    message: str = "",
+}
+
+@derive(std.Json)
+priv struct FinalizeRequest { key: str, size_bytes: str, version: str }
+
+@derive(std.Json)
+priv struct FinalizeReply { ok: bool = false, message: str = "" }
+
+pub fn GhaStore.new(move config: GhaStoreConfig) -> GhaStore {
+    let version: str = std.enc.hex_32(std.crypto.sha256("package-cache-v1|${config.version_salt}"))
+    GhaStore { config, version, state: std.sync.Shared.new_mutex<StoreState>(StoreState {}), url_lookups: std.sync.SingleFlight.new(), lookup_slots: std.sync.Shared.new(std.sync.Semaphore.new(LOOKUP_WORKERS)) }
+}
+
+pub fn GhaStore.release(move store: GhaStore) {
+    let GhaStore { state, url_lookups, lookup_slots, .. } = move store
+    std.sync.Shared.release_mutex(move state)
+    std.sync.SingleFlight.release(move url_lookups)
+    std.sync.Shared.release(move lookup_slots)
+}
+
+pub fn GhaStore.stats(store: GhaStore) -> StoreStats {
+    std.sync.Shared.with_mutex(store.state, { state => state.stats })
+}
+
+/// Downloads the most recently saved index, or returns `None` if there is none.
+pub fn GhaStore.load_index(store: GhaStore) -> Option<Vec<u8>> needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let prefix: str = store.index_prefix()
+    let .Some(url) = store.look_up_url(prefix, [prefix.clone()])? else { return .None }
+    let request: http.ClientRequest = http.ClientRequest.get(url).with_timeout(BLOB_TIMEOUT).with_max_response_bytes(MAX_INDEX_BYTES)
+    let response: http.ClientResponse = store.send(request, .Other)?
+    if is_gone(response.status) {
+        return .None
+    }
+    require_success("index download", response)?
+    store.count_downloaded(response.body.len())
+    .Some(response.body)
+}
+
+/// Saves a new index, which later calls of [[GhaStore.load_index]] return.
+pub fn GhaStore.save_index(store: GhaStore, bytes: [u8]) needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let content_hash: str = std.enc.hex_32(std.crypto.sha256(bytes))
+    let key: str = "${store.index_prefix()}${store.config.run_id}-${content_hash[0..8]}"
+    if upload(store, key, bytes, DEFAULT_LIMITS)? {
+        return
+    }
+    // The key may be reserved without holding any data, for example if the reply to our own reservation was lost.
+    if store.look_up_url(key, [])? is .None {
+        fail StoreError.Unavailable { detail: "index ${key} is reserved but was never uploaded" }
+    }
+}
+
+/// Returns which of `ids` are not stored. Cached URLs are skipped without cloning them, and the others can then be
+/// read without another lookup.
+pub fn GhaStore.find_missing_packs(store: GhaStore, ids: [PackId]) -> Set<PackId>
+    needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let missing: Set<PackId> = Set.new()
+    let seen: Set<PackId> = Set.new()
+    for id in ids {
+        if seen.insert(id.clone()) && !store.has_cached_url(id) && store.fetch_pack_url(id)? is .None {
+            let _ = missing.insert(id.clone())
+        }
+    }
+    missing
+}
+
+/// Uploads one pack. Returns `false` if its key is already taken. The other upload may still be running or may
+/// have failed, so only [[GhaStore.find_missing_packs]] tells whether the pack can be read.
+pub fn GhaStore.put_pack(store: GhaStore, id: PackId, bytes: [u8]) -> bool needs { http.Client, std.sys.Clock } fails { StoreError } {
+    upload(store, store.pack_key(id), bytes, DEFAULT_LIMITS)?
+}
+
+/// Reads `length` bytes of a pack from `offset` on, or returns `None` if the pack is not stored (any more).
+pub fn GhaStore.get_range(store: GhaStore, id: PackId, offset: u64, length: u64) -> Option<Vec<u8>>
+    needs { http.Client, std.sys.Clock } fails { StoreError } {
+    if length == 0 {
+        return .Some([])
+    }
+    let .Some(url) = store.signed_url(id)? else { return .None }
+    let response: http.ClientResponse = store.send_range(url, offset, length)?
+    if response.status == 403u16 {
+        store.forget_url(id, url)
+        let .Some(fresh_url) = store.signed_url(id)? else { return .None }
+        url = fresh_url
+        response = store.send_range(url, offset, length)?
+    }
+    if is_gone(response.status) {
+        store.forget_url(id, url)
+        return .None
+    }
+    if response.status != 206u16 || response.body.len() != length {
+        fail StoreError.Rejected { detail: "range read of pack ${id.value}: HTTP ${response.status} with ${response.body.len()} bytes" }
+    }
+    store.count_downloaded(length)
+    .Some(response.body)
+}
+
+priv fn GhaStore.send_range(store: GhaStore, url: str, offset: u64, length: u64) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock } fails { StoreError } {
+    // An error's body may be longer than a short range.
+    let max_response_bytes: u64 = std.num.max<u64>(length, MAX_REPLY_BYTES)
+    let request: http.ClientRequest = http.ClientRequest.get(url).with_timeout(BLOB_TIMEOUT).with_max_response_bytes(max_response_bytes)
+    let ranged: http.ClientRequest = request.with_header("Range", "bytes=${offset}-${offset + length - 1}") catch { error => fail invalid_header(error) }
+    store.send(ranged, .Range)?
+}
+
+/// Returns the download URL of a pack. Tasks that need the same unknown URL share one lookup.
+priv fn GhaStore.signed_url(store: GhaStore, id: PackId) -> Option<str> needs { http.Client, std.sys.Clock } fails { StoreError } {
+    if store.cached_url(id) is .Some(url) {
+        return .Some(url)
+    }
+    store.fetch_pack_url(id)?
+}
+
+priv fn GhaStore.fetch_pack_url(store: GhaStore, id: PackId) -> Option<str> needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let outcome: Result<Result<Option<str>, StoreError>, std.tasks.Cancelled> =
+        try store.url_lookups.run_cloned(id.value.clone(), || -> Result<Option<str>, StoreError> { try store.look_up_pack(id) })
+    let .Ok(result) = outcome else { fail StoreError.Unavailable { detail: "the lookup of pack ${id.value} was cancelled" } }
+    result?
+}
+
+priv fn GhaStore.look_up_pack(store: GhaStore, id: PackId) -> Option<str> needs { http.Client, std.sys.Clock } fails { StoreError } {
+    // Another task may have finished the same lookup since the caller checked.
+    if store.cached_url(id) is .Some(url) {
+        return .Some(url)
+    }
+    std.sync.Shared.with(store.lookup_slots, { slots => slots.acquire(1) })
+    defer std.sync.Shared.with(store.lookup_slots, { slots => slots.release(1) })
+    if store.cached_url(id) is .Some(url) {
+        return .Some(url)
+    }
+    let .Some(url) = store.look_up_url(store.pack_key(id), [])? else { return .None }
+    std.sync.Shared.with_mutex(store.state, { mut state => state.signed_urls.insert(id.value.clone(), url.clone()) })
+    .Some(url)
+}
+
+priv fn GhaStore.has_cached_url(store: GhaStore, id: PackId) -> bool {
+    std.sync.Shared.with_mutex(store.state, { state => state.signed_urls.contains(id.value) })
+}
+
+priv fn GhaStore.cached_url(store: GhaStore, id: PackId) -> Option<str> {
+    std.sync.Shared.with_mutex(store.state, { state => try state.signed_urls.get(id.value) })
+}
+
+/// Drops `url` unless another task has already replaced it.
+priv fn GhaStore.forget_url(store: GhaStore, id: PackId, url: str) {
+    std.sync.Shared.with_mutex(store.state, { mut state =>
+        if state.signed_urls.get_view(id.value) is .Some(current) && current == url {
+            let _ = state.signed_urls.remove(id.value)
+        }
+    })
+}
+
+/// Asks for the entry named `key`, or else for the newest one that starts with one of `restore_keys`.
+priv fn GhaStore.look_up_url(store: GhaStore, key: str, restore_keys: [str]) -> Option<str> needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let request: LookupRequest = LookupRequest { key: key.clone(), restore_keys: restore_keys.to_vec(), version: store.version.clone() }
+    let response: http.ClientResponse = store.call_service("GetCacheEntryDownloadURL", request)?
+    // Twirp also answers 404 for a wrong service path, which must not pass for an empty cache.
+    if response.status == 404u16 && body_text(response).contains("not_found") {
+        return .None
+    }
+    let reply: LookupReply = read_reply("cache lookup", response)?
+    if !reply.ok || reply.signed_download_url.len() == 0 {
+        return .None
+    }
+    .Some(reply.signed_download_url)
+}
+
+/// Creates the entry `key`. Returns `false` if the key is already taken.
+priv fn upload(store: GhaStore, key: str, bytes: [u8], limits: UploadLimits) -> bool needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let .Some(url) = store.reserve(key)? else { return false }
+    if bytes.len() <= limits.single_request {
+        store.put_blob(url, bytes)?
+    } else {
+        store.put_blocks(url, bytes, limits.block)?
+    }
+    let request: FinalizeRequest = FinalizeRequest { key: key.clone(), size_bytes: "${bytes.len()}", version: store.version.clone() }
+    let reply: FinalizeReply = read_reply("cache finalization", store.call_service("FinalizeCacheEntryUpload", request)?)?
+    if !reply.ok {
+        fail StoreError.Rejected { detail: "cache finalization of ${key}: ${strip_query(reply.message)}" }
+    }
+    std.sync.Shared.with_mutex(store.state, { mut state => state.stats.bytes_uploaded += bytes.len() })
+    true
+}
+
+/// Claims `key` and returns its upload URL, or `None` if it is already taken.
+priv fn GhaStore.reserve(store: GhaStore, key: str) -> Option<str> needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let request: ReserveRequest = ReserveRequest { key: key.clone(), version: store.version.clone() }
+    let response: http.ClientResponse = store.call_service("CreateCacheEntry", request)?
+    if response.status == 409u16 || says_already_exists(body_text(response)) {
+        return .None
+    }
+    let reply: ReserveReply = read_reply("cache reservation", response)?
+    if !reply.ok || reply.signed_upload_url.len() == 0 {
+        fail StoreError.Rejected { detail: "cache reservation of ${key}: ${strip_query(reply.message)}" }
+    }
+    .Some(reply.signed_upload_url)
+}
+
+priv fn GhaStore.put_blob(store: GhaStore, url: str, bytes: [u8]) needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let request: http.ClientRequest = http.ClientRequest.put(url).with_bytes_body(bytes.to_vec()).with_timeout(BLOB_TIMEOUT)
+    let typed: http.ClientRequest = request.with_header("x-ms-blob-type", "BlockBlob") catch { error => fail invalid_header(error) }
+    require_success("upload", store.send(typed, .Other)?)?
+}
+
+/// Uploads `bytes` in blocks of `block_size`, then joins them into one blob.
+priv fn GhaStore.put_blocks(store: GhaStore, url: str, bytes: [u8], block_size: u64) needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let block_list: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>"
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end: u64 = std.num.min<u64>(start + block_size, bytes.len())
+        // Azure requires ids of equal length. Nine digits encode without padding, so the id is safe in a URL.
+        let block_id: str = std.enc.base64_str("${100_000_000 + start / block_size}", std.enc.Base64.Standard)
+        let request: http.ClientRequest = http.ClientRequest.put("${url}&comp=block&blockid=${block_id}").with_bytes_body(bytes[start..end].to_vec())
+        require_success("block upload", store.send(request.with_timeout(BLOB_TIMEOUT), .Other)?)?
+        block_list.push("<Latest>${block_id}</Latest>")
+        start = end
+    }
+    block_list.push("</BlockList>")
+    let commit: http.ClientRequest = http.ClientRequest.put("${url}&comp=blocklist").with_text_body(block_list).with_timeout(BLOB_TIMEOUT)
+    require_success("block list upload", store.send(commit, .Other)?)?
+}
+
+priv fn GhaStore.call_service<Request: std.Json>(store: GhaStore, method: str, request: Request) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let base_url: str = store.config.results_url
+    let separator: str = if base_url.ends_with("/") { "" } else { "/" }
+    let post: http.ClientRequest = http.ClientRequest.post("${base_url}${separator}${SERVICE_PATH}/${method}").with_json(request)
+    let authorized: http.ClientRequest = post.with_bearer(store.config.runtime_token) catch {
+        // The error quotes the header value.
+        _ => fail StoreError.Rejected { detail: "the runtime token is not a valid header value" },
+    }
+    store.send(authorized.with_max_response_bytes(MAX_REPLY_BYTES), .Metadata)?
+}
+
+/// Sends `request`, repeating it after temporary failures, and returns the final response whatever its status.
+priv fn GhaStore.send(store: GhaStore, request: http.ClientRequest, purpose: RequestPurpose) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock } fails { StoreError } {
+    let attempt: u64 = 0
+    loop {
+        let result: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(request)
+        let status: u16 = if result is .Ok(response) { response.status } else { 0u16 }
+        store.count_request(purpose, status)
+        let backoff_ms: u64 = if status == 429u16 { RATE_LIMIT_DELAY_MS } else { RETRY_DELAY_MS }
+        let delay_ms: u64 = backoff_ms << (2 * attempt)
+        let detail: str = "${http.method_name(request.method)} ${strip_query(request.url)}: HTTP ${status}"
+        match result {
+            .Ok(response) => {
+                if !http.is_retryable_status(status) {
+                    return response
+                }
+                if response.retry_after_secs() is .Some(seconds) {
+                    delay_ms = std.num.min<u64>(seconds, MAX_RETRY_AFTER_SECONDS) * 1_000
+                }
+            },
+            .Err(error) => {
+                detail = redact_client_error(error)
+                if error is .Request { kind: .Cancelled, .. } {
+                    fail StoreError.Unavailable { detail }
+                }
+                if !is_temporary(error) {
+                    fail StoreError.Rejected { detail }
+                }
+            },
+        }
+        attempt += 1
+        if attempt == MAX_ATTEMPTS {
+            fail StoreError.Unavailable { detail }
+        }
+        std.time.sleep(std.time.millis(delay_ms.to_i64()))
+    }
+}
+
+priv fn GhaStore.count_request(store: GhaStore, purpose: RequestPurpose, status: u16) {
+    std.sync.Shared.with_mutex(store.state, { mut state =>
+        if purpose == .Metadata { state.stats.metadata_calls += 1 }
+        if purpose == .Range { state.stats.range_calls += 1 }
+        if status == 429u16 { state.stats.rate_limited += 1 }
+    })
+}
+
+priv fn GhaStore.count_downloaded(store: GhaStore, size: u64) {
+    std.sync.Shared.with_mutex(store.state, { mut state => state.stats.bytes_downloaded += size })
+}
+
+priv fn GhaStore.index_prefix(store: GhaStore) -> str {
+    "${store.config.key_prefix}-index-"
+}
+
+priv fn GhaStore.pack_key(store: GhaStore, id: PackId) -> str {
+    "${store.config.key_prefix}-pack-${id.value}"
+}
+
+/// Whether sending the request again may help. Lookups, block uploads and finalizations can be repeated safely,
+/// and a repeated reservation reports the key as taken.
+priv fn is_temporary(error: http.ClientError) -> bool {
+    match error {
+        .Request { kind: .Connect { .. } | .Dns { .. } | .Timeout { .. } | .Transport { .. } | .BodyRead { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_gone(status: u16) -> bool {
+    status == 404u16 || status == 410u16
+}
+
+priv fn says_already_exists(text: str) -> bool {
+    text.contains("already_exists") || text.contains("already exists")
+}
+
+priv fn require_success(operation: str, response: http.ClientResponse) fails { StoreError } {
+    if !response.is_ok() {
+        fail StoreError.Rejected { detail: "${operation}: HTTP ${response.status}" }
+    }
+}
+
+priv fn read_reply<Reply: std.Json>(operation: str, response: http.ClientResponse) -> Reply fails { StoreError } {
+    require_success("${operation} (${strip_query(body_text(response))})", response)?
+    std.json.decode<Reply>(body_text(response)) catch {
+        error => fail StoreError.Rejected { detail: "${operation}: unexpected reply, ${strip_query(std.text.show(error))}" },
+    }
+}
+
+priv fn body_text(response: http.ClientResponse) -> str {
+    (try std.text.from_utf8_slice(response.body.view_of())).ok() ?? ""
+}
+
+priv fn invalid_header(error: http.InvalidHeader) -> StoreError {
+    StoreError.Rejected { detail: "invalid request header: ${std.text.show(error)}" }
+}
+
+/// Describes `error` without the query of any URL in it, because that part of a signed URL grants access.
+priv fn redact_client_error(error: http.ClientError) -> str {
+    match error {
+        .Request { method, url, kind } => "${http.method_name(method)} ${strip_query(url)}: ${strip_query(std.text.show(kind))}",
+        .Response { method, url, status, kind, .. } =>
+            "${http.method_name(method)} ${strip_query(url)}: HTTP ${status}, ${strip_query(std.text.show(kind))}",
+    }
+}
+
+/// Cuts `text` at its first `?` or `#`.
+priv fn strip_query(text: str) -> str {
+    text.split("?")[0].split("#")[0].clone()
+}

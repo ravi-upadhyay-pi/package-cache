@@ -1,0 +1,562 @@
+/// Tests for the GitHub Actions cache client against the fake in `fake_gha_tests.blood`.
+namespace gha_store
+
+priv fn config(base_url: str) -> GhaStoreConfig {
+    GhaStoreConfig { results_url: base_url.clone(), runtime_token: fake_gha.RUNTIME_TOKEN, key_prefix: "ci", version_salt: "salt", run_id: "42" }
+}
+
+priv fn pack(value: str) -> PackId {
+    PackId { value: value.clone() }
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}
+
+/// Returns `size` bytes that differ from one position to the next.
+priv fn patterned_bytes(size: u64) -> Vec<u8> {
+    [((i * 31 + i / 251) % 256).to_u8() for i in 0..size]
+}
+
+test "loadIndex_nothingSaved_returnsNone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a cache that holds only a pack.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+
+            // Act: load the index.
+            let index: Option<Vec<u8>> = store.load_index()?
+
+            // Assert: there is none.
+            assert index is .None
+        })
+    }
+}
+
+test "loadIndex_severalSaved_returnsNewest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: two indexes from the same run.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            store.save_index("first")?
+            store.save_index("second")?
+
+            // Act: load the index.
+            let index: Option<Vec<u8>> = store.load_index()?
+
+            // Assert: the later one wins.
+            assert index == .Some(bytes_of("second"))
+        })
+    }
+}
+
+test "loadIndex_otherVersionSalt_returnsNone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: an index saved with one salt, and a client with another.
+            let writer: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move writer)
+            writer.save_index("index")?
+            let other_config: GhaStoreConfig = config(base_url)
+            other_config.version_salt = "other"
+            let reader: GhaStore = GhaStore.new(move other_config)
+            defer GhaStore.release(move reader)
+
+            // Act: load the index.
+            let index: Option<Vec<u8>> = reader.load_index()?
+
+            // Assert: the client does not see it.
+            assert index is .None
+        })
+    }
+}
+
+test "loadIndex_serviceKeepsFailing_isUnavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a service that fails more often than the client tries.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            fake_gha.FakeGha.fail_next(.Service, 503u16, 100)
+
+            // Act: load the index.
+            let result: Result<Option<Vec<u8>>, StoreError> = try store.load_index()
+
+            // Assert: the failure is not taken for an empty cache, and the client gave up.
+            assert result is .Err(.Unavailable { .. })
+            assert store.stats().metadata_calls == MAX_ATTEMPTS
+        })
+    }
+}
+
+test "loadIndex_wrongToken_isRejectedWithoutNamingIt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a client with a token the service does not know.
+            let wrong_config: GhaStoreConfig = config(base_url)
+            wrong_config.runtime_token = "wrong-runtime-token"
+            let store: GhaStore = GhaStore.new(move wrong_config)
+            defer GhaStore.release(move store)
+
+            // Act: load the index.
+            let result: Result<Option<Vec<u8>>, StoreError> = try store.load_index()
+
+            // Assert: the client gave up at once, and the error does not contain the token.
+            assert result is .Err(.Rejected { .. })
+            assert !std.text.show(result).contains("wrong-runtime-token")
+            assert store.stats().metadata_calls == 1
+        })
+    }
+}
+
+test "loadIndex_unknownServicePath_isRejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a results URL with a path the service does not have.
+            let store: GhaStore = GhaStore.new(config("${base_url}/wrong"))
+            defer GhaStore.release(move store)
+
+            // Act: load the index.
+            let result: Result<Option<Vec<u8>>, StoreError> = try store.load_index()
+
+            // Assert: its 404 is not taken for an empty cache.
+            assert result is .Err(.Rejected { .. })
+        })
+    }
+}
+
+test "saveIndex_differentContents_usesDifferentKeys" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a client.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+
+            // Act: save two indexes, the first one twice.
+            store.save_index("first")?
+            store.save_index("first")?
+            store.save_index("second")?
+
+            // Assert: each content has one key with the prefix, the run and the start of its hash.
+            assert fake_gha.FakeGha.keys() == ["ci-index-42-a7937b64", "ci-index-42-16367aac"]
+        })
+    }
+}
+
+test "saveIndex_keyReservedWithoutData_isUnavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: the key is taken, but nothing was uploaded.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            fake_gha.FakeGha.reserve_entry("ci-index-42-a7937b64", store.version)
+
+            // Act: save the index with that key.
+            let result: Result<(), StoreError> = try store.save_index("first")
+
+            // Assert: the client does not claim that it was saved.
+            assert result is .Err(.Unavailable { .. })
+        })
+    }
+}
+
+test "putPack_small_usesOneRequest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a client and a pack.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            let bytes: Vec<u8> = patterned_bytes(5_000)
+
+            // Act: upload the pack.
+            let created: bool = store.put_pack(pack("a"), bytes.view_of())?
+
+            // Assert: it was sent in one piece and can be read.
+            assert created
+            assert fake_gha.FakeGha.traffic().blob_writes == 1
+            assert store.get_range(pack("a"), 0, 5_000)? == .Some(bytes)
+        })
+    }
+}
+
+test "putPack_existingKey_returnsFalse" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a stored pack.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+
+            // Act: upload it again.
+            let created: bool = store.put_pack(pack("a"), "bytes")?
+
+            // Assert: that is not an error, and no bytes were sent.
+            assert !created
+            assert fake_gha.FakeGha.traffic().blob_writes == 1
+        })
+    }
+}
+
+test "upload_aboveSingleRequestLimit_joinsBlocksInOrder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a pack that needs eleven full blocks and a rest.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            let bytes: Vec<u8> = patterned_bytes(11 * 400 + 7)
+
+            // Act: upload it with small limits.
+            let created: bool = upload(store, "ci-pack-a", bytes.view_of(), UploadLimits { single_request: 1_000, block: 400 })?
+
+            // Assert: twelve blocks and the block list were sent, and the result is the original.
+            assert created
+            assert fake_gha.FakeGha.traffic().blob_writes == 13
+            assert store.get_range(pack("a"), 0, bytes.len())? == .Some(bytes)
+        })
+    }
+}
+
+test "getRange_middleOfPack_returnsExactBytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a stored pack.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            let bytes: Vec<u8> = patterned_bytes(5_000)
+            assert store.put_pack(pack("a"), bytes.view_of())?
+
+            // Act: read two ranges of it.
+            let middle: Option<Vec<u8>> = store.get_range(pack("a"), 1_000, 300)?
+            let end: Option<Vec<u8>> = store.get_range(pack("a"), 4_999, 1)?
+
+            // Assert: both are right, and one lookup was enough (the other two calls are from the upload).
+            assert middle == .Some(bytes.slice(1_000, 1_300))
+            assert end == .Some(bytes.slice(4_999, 5_000))
+            assert store.stats().metadata_calls == 3
+        })
+    }
+}
+
+test "getRange_pastEndOfPack_isRejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a pack of five bytes.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+
+            // Act: read more than it has.
+            let result: Result<Option<Vec<u8>>, StoreError> = try store.get_range(pack("a"), 3, 10)
+
+            // Assert: the client reports it, without the secret part of the URL.
+            assert result is .Err(.Rejected { .. })
+            assert !std.text.show(result).contains(fake_gha.URL_SECRET)
+        })
+    }
+}
+
+test "getRange_unknownPack_returnsNone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: an empty cache.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+
+            // Act: read from a pack that was never stored.
+            let bytes: Option<Vec<u8>> = store.get_range(pack("a"), 0, 1)?
+
+            // Assert: there is nothing, and no blob was requested.
+            assert bytes is .None
+            assert fake_gha.FakeGha.traffic().blob_reads == 0
+        })
+    }
+}
+
+test "getRange_packEvicted_returnsNone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a pack that is deleted after the client learned its URL.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+            assert store.get_range(pack("a"), 0, 5)? is .Some(_)
+            fake_gha.FakeGha.delete_entry("ci-pack-a")
+
+            // Act: read it again, then ask whether it is missing.
+            let bytes: Option<Vec<u8>> = store.get_range(pack("a"), 0, 5)?
+            let missing: Set<PackId> = store.find_missing_packs([pack("a")])?
+
+            // Assert: it is gone, and the dead URL was forgotten.
+            assert bytes is .None
+            assert missing.contains(pack("a"))
+        })
+    }
+}
+
+test "getRange_expiredUrl_looksUpNewUrl" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a pack whose known URL has expired.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+            assert store.get_range(pack("a"), 0, 5)? is .Some(_)
+            let before: StoreStats = store.stats()
+            fake_gha.FakeGha.expire_urls()
+
+            // Act: read it again.
+            let bytes: Option<Vec<u8>> = store.get_range(pack("a"), 0, 5)?
+
+            // Assert: one more lookup and one more read were enough.
+            assert bytes == .Some(bytes_of("bytes"))
+            assert store.stats().metadata_calls == before.metadata_calls + 1
+            assert store.stats().range_calls == before.range_calls + 2
+        })
+    }
+}
+
+test "getRange_urlAlwaysRefused_isRejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a blob store that refuses every URL.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+            fake_gha.FakeGha.fail_next(.BlobRead, 403u16, 100)
+
+            // Act: read the pack.
+            let result: Result<Option<Vec<u8>>, StoreError> = try store.get_range(pack("a"), 0, 5)
+
+            // Assert: the client asked for a new URL only once.
+            assert result is .Err(.Rejected { .. })
+            assert store.stats().range_calls == 2
+        })
+    }
+}
+
+test "getRange_rateLimited_triesAgain" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a blob store that refuses the next two reads for now.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+            fake_gha.FakeGha.fail_next(.BlobRead, 429u16, 2)
+
+            // Act: read the pack.
+            let bytes: Option<Vec<u8>> = store.get_range(pack("a"), 0, 5)?
+
+            // Assert: the third attempt succeeded.
+            assert bytes == .Some(bytes_of("bytes"))
+            assert store.stats().rate_limited == 2
+        })
+    }
+}
+
+test "getRange_concurrentCallsForOnePack_shareOneLookup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a stored pack and a slow service, so that all calls overlap.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("a"), "bytes")?
+            let before: StoreStats = store.stats()
+            fake_gha.FakeGha.delay_lookups(200)
+
+            // Act: read the pack from sixteen tasks.
+            let results: Vec<Result<Option<Vec<u8>>, StoreError>> = std.tasks.run_workers(16, { _: u64 => try store.get_range(pack("a"), 0, 5) })
+
+            // Assert: everyone got the bytes from a single lookup.
+            for result in results {
+                assert result == .Ok(.Some(bytes_of("bytes")))
+            }
+            assert store.stats().metadata_calls == before.metadata_calls + 1
+            assert store.stats().range_calls == 16
+        })
+    }
+}
+
+test "findMissingPacks_someStored_returnsOthersAndKeepsUrls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: twenty packs, of which only the even ones are stored.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            let ids: Vec<PackId> = [pack("${i}") for i in 0..20]
+            for i in 0..10 {
+                assert store.put_pack(ids[2 * i], "bytes")?
+            }
+
+            // Act: ask for all of them, then read a stored one.
+            let missing: Set<PackId> = store.find_missing_packs(ids.view_of())?
+            let calls_after_lookup: u64 = store.stats().metadata_calls
+            let bytes: Option<Vec<u8>> = store.get_range(ids[4], 0, 5)?
+
+            // Assert: exactly the odd ones are missing, and the read needed no further lookup.
+            assert missing.len() == 10
+            for i in 0..10 {
+                assert missing.contains(ids[2 * i + 1])
+            }
+            assert bytes is .Some(_)
+            assert store.stats().metadata_calls == calls_after_lookup
+        })
+    }
+}
+
+test "findMissingPacks_duplicatesAndCachedUrls_looksUpUncachedOnce" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: one stored pack whose URL is already cached, and one missing pack passed twice.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            assert store.put_pack(pack("present"), "bytes")?
+            assert store.get_range(pack("present"), 0, 5)? is .Some(_)
+            let before: u64 = store.stats().metadata_calls
+
+            // Act: validate both packs with duplicates.
+            let missing: Set<PackId> = store.find_missing_packs([pack("present"), pack("gone"), pack("gone")])?
+
+            // Assert: the cached pack was skipped and the missing pack was looked up once.
+            assert missing.items() == [pack("gone")]
+            assert store.stats().metadata_calls == before + 1
+        })
+    }
+}
+
+test "findMissingPacks_manyConcurrentPacks_boundsActiveLookups" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Arrange: a gated http.Client that holds each lookup until released, and sixteen distinct uncached packs.
+        let store: GhaStore = GhaStore.new(config("http://127.0.0.1"))
+        defer GhaStore.release(move store)
+        let entered: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new(std.sync.Semaphore.new(0))
+        defer std.sync.Shared.release(move entered)
+        let release: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new(std.sync.Semaphore.new(0))
+        defer std.sync.Shared.release(move release)
+        let counts: std.sync.Shared<std.sync.Mutex<(u64, u64)>> = std.sync.Shared.new_mutex((0u64, 0u64))
+        defer std.sync.Shared.release_mutex(move counts)
+        let cap: http.BodyMintCap = http.next_client_issuer()
+        provide { fake_gha.GatedClient(cap, "{\"ok\":false}", counts.share(), entered.share(), release.share()) } {
+            // Act: launch sixteen lookups, wait for eight to enter, verify no ninth enters, then release them.
+            let results: Vec<Result<Set<PackId>, StoreError>> = scope {
+                let calls: std.tasks.Task<Vec<Result<Set<PackId>, StoreError>>, std.tasks.NoError> = fork {
+                    std.tasks.run_workers(16, { worker: u64 => try store.find_missing_packs([pack("p${worker}")]) })
+                }
+                defer std.sync.Shared.with(release, { sem => sem.release(16) })
+                assert std.sync.Shared.with(entered, { sem => sem.acquire_timeout(LOOKUP_WORKERS, std.time.millis(5_000)) })
+                assert !std.sync.Shared.with(entered, { sem => sem.acquire_timeout(1, std.time.millis(100)) })
+                assert std.sync.Shared.with_mutex(counts, { pair => pair.1 }) == LOOKUP_WORKERS
+                std.sync.Shared.with(release, { sem => sem.release(LOOKUP_WORKERS) })
+                assert std.sync.Shared.with(entered, { sem => sem.acquire_timeout(LOOKUP_WORKERS, std.time.millis(5_000)) })
+                std.sync.Shared.with(release, { sem => sem.release(LOOKUP_WORKERS) })
+                std.tasks.Task.join_ok(move calls)
+            }
+
+            // Assert: every pack finished missing without ever exceeding the global concurrency limit.
+            for result in results {
+                assert result is .Ok(missing) && missing.len() == 1
+            }
+            assert std.sync.Shared.with_mutex(counts, { pair => pair.1 }) == LOOKUP_WORKERS
+        }
+    }
+}
+
+test "findMissingPacks_noIds_makesNoCalls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a client.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+
+            // Act: ask for nothing.
+            let missing: Set<PackId> = store.find_missing_packs([])?
+
+            // Assert: nothing is missing, and the service was not asked.
+            assert missing.len() == 0
+            assert store.stats() == StoreStats {}
+        })
+    }
+}
+
+test "findMissingPacks_serviceFails_isUnavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a service that keeps failing.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            fake_gha.FakeGha.fail_next(.Service, 503u16, 100)
+
+            // Act: look for two packs.
+            let result: Result<Set<PackId>, StoreError> = try store.find_missing_packs([pack("a"), pack("b")])
+
+            // Assert: the failure is not taken for missing packs.
+            assert result is .Err(.Unavailable { .. })
+        })
+    }
+}
+
+test "stats_mixedTraffic_countsRequestsAndBytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a client whose first request is refused for now.
+            let store: GhaStore = GhaStore.new(config(base_url))
+            defer GhaStore.release(move store)
+            fake_gha.FakeGha.fail_next(.Service, 429u16, 1)
+
+            // Act: save and load an index and a pack.
+            store.save_index("index")?
+            assert store.put_pack(pack("a"), "0123456789")?
+            assert store.load_index()? is .Some(_)
+            assert store.get_range(pack("a"), 2, 3)? is .Some(_)
+
+            // Assert: one refused call, two for each upload and one for each lookup.
+            let expected: StoreStats = StoreStats { metadata_calls: 7, rate_limited: 1, range_calls: 1, bytes_downloaded: 8, bytes_uploaded: 15 }
+            assert store.stats() == expected
+            assert fake_gha.FakeGha.traffic().service_calls == 7
+        })
+    }
+}
+
+test "readReply_camelCaseNames_readsUrl" {
+    // Arrange: a reply with the other spelling that the service's JSON format allows.
+    let body: str = "{\"ok\":true,\"signedDownloadUrl\":\"https://example.com/blob\",\"matchedKey\":\"key\"}"
+    let response: http.ClientResponse = http.ClientResponse { status: 200u16, headers: http.ClientHeaders.new(), body: bytes_of(body) }
+
+    // Act: read it.
+    let reply: LookupReply = read_reply("cache lookup", response)?
+
+    // Assert: the URL was found.
+    assert reply.ok
+    assert reply.signed_download_url == "https://example.com/blob"
+}
+
+test "redactClientError_signedUrlAnywhere_hidesQuery" {
+    // Arrange: every error that can quote a URL.
+    let blob_url: str = "https://example.blob.core.windows.net/cache/blob"
+    let signed_url: str = "${blob_url}?se=2026&sp=rw&sig=secret-sas-token"
+    let kinds: Vec<http.RequestError> = [
+        .Timeout { phase: .Total },
+        .Transport { detail: "connection reset" },
+        .InvalidUrl { detail: "bad url: ${signed_url}" },
+        .Downgrade { target: signed_url.clone() },
+        .BadRedirect { detail: "cannot follow ${signed_url}" },
+    ]
+    let errors: Vec<http.ClientError> = [http.ClientError.Request { method: .Get, url: signed_url.clone(), kind: kind.clone() } for kind in kinds]
+    errors.push(http.ClientError.Response {
+        method: .Get, url: signed_url.clone(), status: 200u16, headers: http.ClientHeaders.new(), body: [], kind: .Malformed { detail: signed_url.clone() },
+    })
+    errors.push(http.ClientError.Request { method: .Get, url: "${blob_url}#sig=secret-sas-token", kind: .Cancelled })
+
+    // Act: describe them.
+    let texts: Vec<str> = [redact_client_error(error) for error in errors]
+
+    // Assert: the blob is named, its token is not.
+    for text in texts {
+        assert text.starts_with("GET ${blob_url}: ")
+        assert !text.contains("secret-sas-token")
+        assert !text.contains("se=2026")
+    }
+}
