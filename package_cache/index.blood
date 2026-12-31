@@ -435,8 +435,7 @@ priv fn Index.remove_chunks(mut index: Index, chunk_ids: [ChunkId]) -> Set<str> 
 }
 
 priv fn saturating_add(a: u64, b: u64) -> u64 {
-    let max_u64: u64 = 18_446_744_073_709_551_615u64
-    if a > max_u64 - b { max_u64 } else { a + b }
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
 priv fn est_live_chunk_bytes(compressed: u64, live_uncomp: u64, total_uncomp: u64) -> u64 {
@@ -448,7 +447,7 @@ priv fn est_live_chunk_bytes(compressed: u64, live_uncomp: u64, total_uncomp: u6
     }
     let numerator: u64 = compressed
     let denominator: u64 = total_uncomp
-    while numerator > 18_446_744_073_709_551_615u64 / live_uncomp {
+    while numerator > std.u64.MAX / live_uncomp {
         numerator /= 2
         denominator /= 2
     }

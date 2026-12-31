@@ -90,8 +90,8 @@ priv fn serve(port: u16, work_dir: str, options: StoreOptions) -> Option<str>
 priv fn open_engine(work_dir: str, options: StoreOptions) -> Engine
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { StartError } {
     if options.store is .None {
-        if options.key_prefix.is_some() || options.version_salt.is_some() || options.writable {
-            fail StartError { reason: "--key-prefix, --version-salt and --writable need --store" }
+        if options.key_prefix.is_some() || options.version_salt.is_some() || options.writable || options.max_range_gap_kib.is_some() {
+            fail StartError { reason: "--key-prefix, --version-salt, --writable and --max-range-gap-kib need --store" }
         }
         return Engine.open(work_dir) catch { error => fail directory_error(error) }
     }

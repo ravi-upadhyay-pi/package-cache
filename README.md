@@ -32,7 +32,7 @@ It listens on `127.0.0.1` only, and opens the port once it is ready, so a succes
 Add this to the project's `.weld.local`:
 
 ```python
-remote_cache(address = "grpc://127.0.0.1:8980", upload = True, tls = False)
+cache(address = "grpc://127.0.0.1:8980", upload = True, tls = False)
 ```
 
 Stop the server after the build:

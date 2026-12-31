@@ -24,9 +24,11 @@ function writeRandomFile(path, totalBytes) {
   const fd = openSync(path, 'w');
   try {
     for (let remaining = totalBytes; remaining > 0; ) {
-      const count = Math.min(remaining, CHUNK_BYTES);
-      writeSync(fd, randomBytes(count));
-      remaining -= count;
+      const chunk = randomBytes(Math.min(remaining, CHUNK_BYTES));
+      for (let offset = 0; offset < chunk.length; ) {
+        offset += writeSync(fd, chunk, offset, chunk.length - offset);
+      }
+      remaining -= chunk.length;
     }
   } finally {
     closeSync(fd);

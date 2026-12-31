@@ -154,13 +154,16 @@ pub fn GhaStore.save_index(store: GhaStore, bytes: [u8]) needs { http.Client, st
 /// validated concurrently (bounded by [[LOOKUP_WORKERS]]) so they can then be read without another lookup.
 pub fn GhaStore.find_missing_packs(store: GhaStore, ids: [PackId]) -> Set<PackId>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
-    let seen: Set<PackId> = Set.new()
-    let uncached: Vec<PackId> = []
-    for id in ids {
-        if seen.insert(id.clone()) && !store.has_cached_url(id) {
-            uncached.push(id.clone())
+    let uncached: Vec<PackId> = std.sync.Shared.with_mutex(store.state, { state =>
+        let seen: Set<PackId> = Set.new()
+        let missing_urls: Vec<PackId> = []
+        for id in ids {
+            if seen.insert(id.clone()) && !state.signed_urls.contains(id.value) {
+                missing_urls.push(id.clone())
+            }
         }
-    }
+        missing_urls
+    })
     let results: Vec<bool> = std.tasks.all_n<bool, StoreError>(uncached.len(), LOOKUP_WORKERS, { index =>
         try { store.fetch_pack_url(uncached[index])?.is_none() }
     })?
@@ -241,10 +244,6 @@ priv fn GhaStore.look_up_pack(store: GhaStore, id: PackId) -> Option<str> needs 
     let .Some(url) = store.look_up_url(store.pack_key(id), [])? else { return .None }
     std.sync.Shared.with_mutex(store.state, { mut state => state.signed_urls.insert(id.value.clone(), url.clone()) })
     .Some(url)
-}
-
-priv fn GhaStore.has_cached_url(store: GhaStore, id: PackId) -> bool {
-    std.sync.Shared.with_mutex(store.state, { state => state.signed_urls.contains(id.value) })
 }
 
 priv fn GhaStore.cached_url(store: GhaStore, id: PackId) -> Option<str> {

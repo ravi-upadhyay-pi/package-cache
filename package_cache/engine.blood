@@ -15,6 +15,7 @@ priv const FETCH_WORKERS: u64 = 8
 priv const COMPRESS_WORKERS: u64 = 4
 priv const COMPRESS_WAVE_CHUNKS: u64 = 16
 priv const PACK_UPLOAD_WORKERS: u64 = 4
+priv const PACK_UPLOAD_QUEUE_CAPACITY: u64 = 2
 
 /// The cache of one run, shared by all connections. Must be given back with [[Engine.release]].
 pub struct Engine {
@@ -254,7 +255,7 @@ pub fn Engine.prefetch_blobs(engine: Engine, digests: [Digest]) -> PrefetchOutco
     if chunk_ids.is_empty() {
         return outcome
     }
-    let claims: ChunkClaims = engine.claim_chunks(chunk_ids.view_of())
+    let claims: ChunkClaims = claim_chunks(engine, chunk_ids.view_of())
     if !claims.fetches.is_empty() {
         let requested_digests: Set<Digest> = Set.new()
         for digest in digests {
@@ -263,7 +264,7 @@ pub fn Engine.prefetch_blobs(engine: Engine, digests: [Digest]) -> PrefetchOutco
         engine.execute_claimed_fetches(remote.store, claims.fetches, claims.claim_by_chunk, digests_by_chunk, requested_digests, mut outcome)
     }
     for target in claims.waited {
-        if engine.wait_for_claim(target) is .Err(error) {
+        if wait_for_claim(engine, target) is .Err(error) {
             record_chunk_error(digests_by_chunk, target.chunk_id, error, mut outcome)
         }
     }
@@ -492,17 +493,17 @@ priv fn Engine.fetch_blob(engine: Engine, digest: Digest, reason: ReadReason) ->
 priv fn Engine.fetch_chunk_for_blob(engine: Engine, digest: Digest, chunk_id: ChunkId, reason: ReadReason) -> Option<str>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
     let .Some(remote) = engine.remote else { return .None }
-    let claims: ChunkClaims = engine.claim_chunks([chunk_id])
-    for target in claims.waited {
-        engine.wait_for_claim(target)?
+    let claims: ChunkClaims = claim_chunks(engine, [chunk_id])
+    if wait_for_claims(engine, claims.waited.view_of()) is .Some(error) {
+        fail error
     }
     if !claims.fetches.is_empty() {
-        engine.fetch_single_claimed_chunk(remote.store, claims.fetches, claims.claim_by_chunk, reason)?
+        fetch_single_claimed_chunk(engine, remote.store, claims.fetches, claims.claim_by_chunk, reason)?
     }
     engine.local_path(digest)
 }
 
-priv fn Engine.fetch_single_claimed_chunk(
+priv fn fetch_single_claimed_chunk(
     engine: Engine,
     store: gha_store.GhaStore,
     move fetches: Vec<ChunkFetch>,
@@ -538,7 +539,7 @@ priv fn Engine.fetch_single_claimed_chunk(
             first_error = .Some(error)
         },
     }
-    let _ = engine.record_and_release_claims(claim_by_chunk, failed_by_chunk, missing_packs, mut written_chunks, reason == .Demand, Set.new())
+    let _ = record_and_release_claims(engine, claim_by_chunk, failed_by_chunk, missing_packs, mut written_chunks, reason == .Demand, Set.new())
     if first_error is .Some(error) {
         fail error
     }
@@ -584,16 +585,20 @@ priv fn Engine.execute_claimed_fetches(
         }
         written_chunks.push(move chunk)
     }
-    for digest in engine.record_and_release_claims(claim_by_chunk, failed_by_chunk, missing_packs, mut written_chunks, true, requested_digests) {
+    for digest in record_and_release_claims(engine, claim_by_chunk, failed_by_chunk, missing_packs, mut written_chunks, true, requested_digests) {
         let _ = outcome.fetched.insert(digest.clone())
     }
 }
 
-priv fn Engine.claim_chunks(engine: Engine, chunk_ids: [ChunkId]) -> ChunkClaims {
+/// Claims unfetched chunks and registers every returned `WaitTarget` in `fetch_waiters_by_claim`.
+/// Callers must pass every `WaitTarget` to [[wait_for_claim]] or [[release_fetch_waiters]].
+priv fn claim_chunks(engine: Engine, chunk_ids: [ChunkId]) -> ChunkClaims {
     std.sync.Shared.with_mutex(engine.state, { mut state =>
         let claims: ChunkClaims = ChunkClaims {}
         for chunk_id in chunk_ids {
             if state.in_flight_chunks.lookup(chunk_id) is .Some(claim_id) {
+                let count: u64 = state.fetch_waiters_by_claim.lookup(claim_id) ?? 0
+                state.fetch_waiters_by_claim.insert(claim_id, count + 1)
                 claims.waited.push(WaitTarget { chunk_id, claim_id })
                 continue
             }
@@ -608,20 +613,33 @@ priv fn Engine.claim_chunks(engine: Engine, chunk_ids: [ChunkId]) -> ChunkClaims
     })
 }
 
-priv fn Engine.wait_for_claim(engine: Engine, target: WaitTarget) -> Result<(), ReadError> {
-    let registered: bool = false
+priv fn wait_for_claims(engine: Engine, targets: [WaitTarget]) -> Option<ReadError> {
+    for index in 0..targets.len() {
+        if wait_for_claim(engine, targets[index]) is .Err(error) {
+            if index + 1 < targets.len() {
+                release_fetch_waiters(engine, targets[(index + 1)..targets.len()])
+            }
+            return .Some(error)
+        }
+    }
+    .None
+}
+
+priv fn release_fetch_waiters(engine: Engine, targets: [WaitTarget]) {
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        for target in targets {
+            state.release_fetch_waiter(target.claim_id)
+        }
+    })
+}
+
+priv fn wait_for_claim(engine: Engine, target: WaitTarget) -> Result<(), ReadError> {
     loop {
         let poll: WaitPoll = std.sync.Shared.with_mutex(engine.state, { mut state =>
             if state.in_flight_chunks.lookup(target.chunk_id) != .Some(target.claim_id) {
                 let error: Option<ReadError> = state.failed_fetch_claims.lookup(target.claim_id)
-                if registered {
-                    state.release_fetch_waiter(target.claim_id)
-                }
+                state.release_fetch_waiter(target.claim_id)
                 return .Done(if error is .Some(err) { .Err(err) } else { .Ok(()) })
-            }
-            if !registered {
-                let count: u64 = state.fetch_waiters_by_claim.lookup(target.claim_id) ?? 0
-                state.fetch_waiters_by_claim.insert(target.claim_id, count + 1)
             }
             let flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new(std.sync.WaitFlag.new())
             std.sync.Shared.with_mutex(engine.fetch_waiters, { mut waiters => waiters.push_linear(flag.share()) })
@@ -629,10 +647,7 @@ priv fn Engine.wait_for_claim(engine: Engine, target: WaitTarget) -> Result<(), 
         })
         let flag: std.sync.Shared<std.sync.WaitFlag> = match move poll {
             .Done(outcome) => return outcome,
-            .Pending(wait_flag) => {
-                registered = true
-                wait_flag
-            },
+            .Pending(wait_flag) => wait_flag,
         }
         let woke: bool = std.sync.Shared.with(flag, { inner => inner.wait_cancel(.None) })
         std.sync.Shared.release(move flag)
@@ -643,7 +658,7 @@ priv fn Engine.wait_for_claim(engine: Engine, target: WaitTarget) -> Result<(), 
     }
 }
 
-priv fn Engine.record_and_release_claims(
+priv fn record_and_release_claims(
     engine: Engine,
     claim_by_chunk: Map<ChunkId, u64>,
     failed_by_chunk: Map<ChunkId, ReadError>,
@@ -1199,7 +1214,7 @@ priv fn Engine.upload_blobs(engine: Engine, store: gha_store.GhaStore, planned: 
     if chunks.is_empty() {
         return []
     }
-    let queue: std.sync.Channel<PackJob> = std.sync.Channel.new(PACK_UPLOAD_WORKERS)
+    let queue: std.sync.Channel<PackJob> = std.sync.Channel.new(PACK_UPLOAD_QUEUE_CAPACITY)
     defer std.sync.Channel.release(move queue)
     let pipeline: std.sync.Shared<std.sync.Mutex<UploadPipelineState>> = std.sync.Shared.new_mutex(UploadPipelineState {})
     defer std.sync.Shared.release_mutex(move pipeline)

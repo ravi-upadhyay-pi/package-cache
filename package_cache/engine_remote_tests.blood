@@ -867,3 +867,93 @@ test "Engine.openRemote_prunedMixedChunkHole_reloadsAndUnpacksLiveBlob" {
         })
     }
 }
+
+test "Engine.waitForClaim_ownerFailsBetweenClaimAndWait_returnsUnavailableWithoutLeaking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: an owner and a waiter claim the same chunk before the owner's read fails with 503.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            defer Engine.release(move second)
+            let .Some(chunk_id) = std.sync.Shared.with_mutex(second.state, { state => state.index.locate_chunk(built.blobs[0]) }) else {
+                assert false
+                return
+            }
+            let owner_claims: ChunkClaims = claim_chunks(second, [chunk_id])
+            let waiter_claims: ChunkClaims = claim_chunks(second, [chunk_id])
+            let .Some(remote) = second.remote else {
+                assert false
+                return
+            }
+            fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 4)
+
+            // Act: finish the owner with 503 before the waiter calls wait_for_claim.
+            let owner_result: Result<(), ReadError> = try fetch_single_claimed_chunk(second, remote.store, owner_claims.fetches, owner_claims.claim_by_chunk, .Demand)
+            let waiter_result: Result<(), ReadError> = wait_for_claim(second, waiter_claims.waited[0])
+            let state_cleared: bool = std.sync.Shared.with_mutex(second.state, { state =>
+                state.fetched_blobs.is_empty() && state.in_flight_chunks.is_empty() && state.fetch_waiters_by_claim.is_empty() && state.failed_fetch_claims.is_empty()
+            })
+
+            // Assert: the waiter sees Unavailable instead of a missing blob, and waiter tracking is cleared.
+            assert waiter_claims.waited.len() == 1
+            assert owner_result is .Err(.Unavailable { .. })
+            assert waiter_result is .Err(.Unavailable { .. })
+            assert state_cleared
+        })
+    }
+}
+
+test "Engine.waitForClaims_firstWaitFails_releasesRemainingWaiters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: two in-flight chunks claimed by separate owners, then waited on together.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            defer Engine.release(move first)
+            let large_a: Digest = upload_blob(first, std.sys.Random.bytes(CHUNK_SIZE_THRESHOLD)?.view_of())?
+            let large_b: Digest = upload_blob(first, std.sys.Random.bytes(CHUNK_SIZE_THRESHOLD)?.view_of())?
+            first.put_action_result(digest_of(b"pair"), build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+                output_files: [
+                    build.bazel.remote.execution.v2.OutputFile { path: "a", digest: .Some(to_proto(large_a)) },
+                    build.bazel.remote.execution.v2.OutputFile { path: "b", digest: .Some(to_proto(large_b)) },
+                ],
+            }))
+            let _ = first.flush()?
+            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            defer Engine.release(move second)
+            let .Some(chunk_a) = std.sync.Shared.with_mutex(second.state, { state => state.index.locate_chunk(large_a) }) else {
+                assert false
+                return
+            }
+            let .Some(chunk_b) = std.sync.Shared.with_mutex(second.state, { state => state.index.locate_chunk(large_b) }) else {
+                assert false
+                return
+            }
+            let owner_a: ChunkClaims = claim_chunks(second, [chunk_a])
+            let owner_b: ChunkClaims = claim_chunks(second, [chunk_b])
+            let waiter_claims: ChunkClaims = claim_chunks(second, [chunk_a, chunk_b])
+            let .Some(remote) = second.remote else {
+                assert false
+                return
+            }
+            fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 4)
+
+            // Act: fail the first owner, wait on both claims together, then finish the second owner.
+            let _ = try fetch_single_claimed_chunk(second, remote.store, owner_a.fetches, owner_a.claim_by_chunk, .Demand)
+            let waited_error: Option<ReadError> = wait_for_claims(second, waiter_claims.waited.view_of())
+            let empty_chunks: Vec<UnpackedChunk> = []
+            let _ = record_and_release_claims(second, owner_b.claim_by_chunk, Map.new(), Set.new(), mut empty_chunks, false, Set.new())
+            let waiter_maps_empty: bool = std.sync.Shared.with_mutex(second.state, { state =>
+                state.fetch_waiters_by_claim.is_empty() && state.failed_fetch_claims.is_empty()
+            })
+
+            // Assert: both waiter registrations were released when the first wait exited early.
+            assert waiter_claims.waited.len() == 2
+            assert waited_error is .Some(.Unavailable { .. })
+            assert waiter_maps_empty
+        })
+    }
+}

@@ -1,4 +1,6 @@
 name: Presubmit
+permissions:
+  contents: read
 on:
   pull_request:
   push:
@@ -19,12 +21,8 @@ jobs:
       - run: weld build //...
       - run: weld test //...
       - run: |
-          node -e '
-            const { execFileSync, spawnSync } = require("node:child_process");
-            const out = JSON.parse(execFileSync("weld", ["--json", "build", "//package_cache:package_cache"], { encoding: "utf8" }));
-            const res = spawnSync(process.execPath, ["e2e/run_e2e.mjs", "local", out.materialized[0].path], { stdio: "inherit" });
-            process.exit(res.status ?? 1);
-          '
+          weld build --out "${{ runner.temp }}/reapi-cache" //package_cache:package_cache
+          node e2e/run_e2e.mjs local "${{ runner.temp }}/reapi-cache"
   # Saves a build in the real GitHub Actions cache. The next job restores it on a new machine.
   e2e-gha-save:
     runs-on: ubuntu-latest

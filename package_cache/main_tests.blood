@@ -39,3 +39,45 @@ test "readRunId_noRun_failsOnlyIfWritable" {
         assert read_only is .Ok("")
     }
 }
+
+test "parseMaxRangeGapBytes_zeroAndDefault_returnsBytes" {
+    // Act: parse zero and default KiB values.
+    let zero: u64 = parse_max_range_gap_bytes(0)?
+    let default_value: u64 = parse_max_range_gap_bytes(512)?
+
+    // Assert: values convert directly to bytes.
+    assert zero == 0
+    assert default_value == 512 * 1024
+}
+
+test "parseMaxRangeGapBytes_overflow_fails" {
+    // Arrange: the smallest KiB value that overflows u64 when multiplied by 1024.
+    let too_large: u64 = std.u64.MAX / 1024 + 1
+
+    // Act: parse the overflowing value.
+    let result: Result<u64, StartError> = try parse_max_range_gap_bytes(too_large)
+
+    // Assert: parsing fails cleanly instead of overflowing.
+    assert result is .Err(_)
+}
+
+test "openEngine_maxRangeGapWithoutStore_fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: options specifying --max-range-gap-kib without --store.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let options: StoreOptions = StoreOptions { store: .None, key_prefix: .None, version_salt: .None, writable: false, max_range_gap_kib: .Some(64) }
+
+        // Act: try to open the engine.
+        let result: Result<Engine, StartError> = try open_engine(directory.path(), options)
+
+        // Assert: the option is rejected without --store.
+        match move result {
+            .Ok(engine) => {
+                Engine.release(move engine)
+                assert false
+            },
+            .Err(_) => (),
+        }
+    }
+}

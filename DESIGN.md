@@ -41,13 +41,13 @@ Two REAPI/client invariants govern correctness:
 ### Transport Implementation
 
 Blood `v0.0.22`'s `pkg/grpc` server loop runs handlers synchronously (must not block, cannot finish calls from another thread) and caps streaming replies at 8 MiB (blocking `ByteStream.Read` for larger `blob`s). `reapi-cache` therefore reuses `pkg/grpc`'s public wire helpers (`parse_request_headers`, `Deframer`, `response_headers`, `response_trailers`) inside a blocking connection loop over `http.H2Socket.accept` with `H2Config.max_streams = 1`:
-- Pre-spawn $N$ worker tasks ($N > \text{max\_connections}$, e.g. $72$ for $64$) sharing one listening socket; each accepts a connection and handles one RPC at a time with ordinary blocking I/O.
+- Pre-spawn `SERVER_TASKS = 128` worker tasks sharing one listening socket; each accepts a connection and handles one RPC at a time with ordinary blocking I/O.
 - `ByteStream.Read` writes up to the current HTTP/2 send window and waits via `poll_stream` for window updates, giving flow-control backpressure for arbitrarily large `blob`s. `ByteStream.Read` and `Write` stream directly from/to disk rather than buffering entire `blob`s in memory.
 
 Required Weld client config (written to `.weld.local`):
 
 ```python
-remote_cache(address = "grpc://127.0.0.1:8980", upload = True, tls = False)
+cache(address = "grpc://127.0.0.1:8980", upload = True, tls = False)
 ```
 
 ### Scope
@@ -133,7 +133,7 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
   - `UpdateActionResult(h, bytes)`: upsert into in-memory `ac` with `last_used_unix = now`.
   - `FindMissingBlobs([h₁..hₖ])`: skip empty `blob`s, `staging/`, and fetched `blobs/`; validate distinct candidate remote `pack_ids` via `find_missing_packs` (evicting missing packs) before answering from the in-memory `index`.
   - `BatchReadBlobs` / `ByteStream.Read`: check empty `blob`, `staging/`, and `blobs/`; on miss, look up `cas` $\to$ `chunks`, call `get_range`, decompress into `blobs/` (skipping holes left by pruned `blob`s), return bytes.
-  - `BatchUpdateBlobs` / `ByteStream.Write`: verify SHA-256 and write raw bytes to `staging/`. **Read-only runs still store writes in `staging/`** (and `ac` in memory) so a build $\to$ clean $\to$ rebuild within one job stays consistent; read-only mode gates **only** `flush` (and CI may disable `default_allow_cache_upload` on PRs to avoid unnecessary uploads).
+  - `BatchUpdateBlobs` / `ByteStream.Write`: verify SHA-256 and write raw bytes to `staging/`. **Read-only runs still store writes in `staging/`** (and `ac` in memory) so a build $\to$ clean $\to$ rebuild within one job stays consistent; read-only mode gates **only** `flush` (and CI may configure `cache(upload = False)` on PRs to avoid unnecessary uploads).
   - **`flush` (`Admin.Flush`):** refuse new RPCs and wait for in-flight RPCs. When writable (and `index` loaded cleanly):
     1. Decode each new `action_result` and any referenced `Tree` `blob`s.
     2. Validate only the remote `pack_id`s relied upon by persistable new `action_result`s (every output empty, staged, or indexed — never fetched-only after eviction), skipping known incomplete actions and unreferenced orphans so a good staged copy is uploaded instead of discarded.
@@ -228,7 +228,7 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 - **Memory ceiling per `pack`:** Each `pack` is currently buffered in memory during `put_pack`, bounding a single `blob` by runner RAM ($\sim 1\text{ GiB}$ safely on $16\text{ GiB}$ runners) rather than GitHub's $10\text{ GiB}$ quota. Streaming `put_pack` directly from disk removes this if ever needed.
 - **Read-only PR runs:** PR runs do not call `save_index`, so only `main` runs refresh `last_used_unix` in the remote `index`. Whether GitHub's own 7-day timer is refreshed by a metadata lookup alone (without downloading bytes) is unverified.
 - **Inline `action_result`s:** All `action_result`s are stored inline in `ac`. Spilling entries $> 16\text{ KiB}$ to `chunk`s is deferred unless `index` grows past $\sim 20\text{–}30\text{ MiB}$.
-- **Metadata lookup ceiling:** On-demand validation skips unrequested `pack`s and caches signed URLs, running sequentially per RPC with a global cap of 8 concurrent pack lookups across all RPCs (a single cold batch referencing many distinct uncached `pack`s therefore pays sequential metadata RTTs once before their URLs are cached). Stage 5 `compaction` bounds small `pack`s to $\le 8$, keeping total `pack`s small (typically $\sim 15\text{–}25$); a multi-GiB cache should raise `pack_size_threshold` to stay well below GitHub's $\approx 100$/min limit.
+- **Metadata lookup ceiling:** On-demand validation skips unrequested `pack`s, caches signed URLs, and validates distinct uncached `pack`s concurrently via `std.tasks.all_n(..., LOOKUP_WORKERS, ...)` with a global cap of 8 concurrent pack lookups across all RPCs. Stage 5 `compaction` bounds small `pack`s to $\le 8$, keeping total `pack`s small (typically $\sim 15\text{–}25$); a multi-GiB cache should raise `pack_size_threshold` to stay well below GitHub's $\approx 100$/min limit.
 - **Why not `bazel-remote` in front of an HTTP proxy?** Adds a second binary/daemon, duplicates every `blob` on local disk, and defaults to per-`blob` `/cas.v2` zstd framing.
 - **Why not `pkg/grpc`'s built-in server?** Synchronous non-blocking handlers cannot wait on `get_range` without stalling other calls on the connection, and server streaming is capped at $8\text{ MiB}$.
 - **Gap-bridging `Range:` coalescing:** Implemented inside `BatchReadBlobs` (default `512 KiB` gap bridged via `--max-range-gap-kib`, capped at `8 MiB` total range). Skipped gap chunks are sliced around and never decompressed.

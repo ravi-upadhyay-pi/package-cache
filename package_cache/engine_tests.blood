@@ -199,3 +199,46 @@ test "Engine.flush_afterHitsAndMisses_countsThem" {
         }
     }
 }
+
+test "mergedRangeLength_gapAtLimit_returnsCombinedLength" {
+    // Arrange: two chunks in the same pack separated by exactly max_range_gap_bytes.
+    let pack_id: gha_store.PackId = gha_store.PackId { value: "pack-a" }
+    let group: RangeGroup = RangeGroup { pack_id: pack_id.clone(), offset: 100, length: 50, chunks: [] }
+    let next: ChunkEntry = ChunkEntry { pack_id, offset: 214, length: 30, uncompressed_len: 30, blob_hashes: [] }
+
+    // Act: compute the merged range length.
+    let merged: Option<u64> = merged_range_length(group, next, 64)
+
+    // Assert: chunks separated by exactly the allowed gap coalesce.
+    assert merged == .Some(144)
+}
+
+test "mergedRangeLength_gapAboveLimit_returnsNone" {
+    // Arrange: two chunks in the same pack separated by one byte more than max_range_gap_bytes.
+    let pack_id: gha_store.PackId = gha_store.PackId { value: "pack-a" }
+    let group: RangeGroup = RangeGroup { pack_id: pack_id.clone(), offset: 100, length: 50, chunks: [] }
+    let next: ChunkEntry = ChunkEntry { pack_id, offset: 215, length: 30, uncompressed_len: 30, blob_hashes: [] }
+
+    // Act: compute the merged range length.
+    let merged: Option<u64> = merged_range_length(group, next, 64)
+
+    // Assert: chunks beyond the allowed gap do not coalesce.
+    assert merged is .None
+}
+
+test "mergedRangeLength_maxCoalescedRangeCap_allowsExactLimitAndRejectsOneByteOver" {
+    // Arrange: two contiguous chunks summing to MAX_COALESCED_RANGE_BYTES, and one byte longer.
+    let pack_id: gha_store.PackId = gha_store.PackId { value: "pack-a" }
+    let half: u64 = MAX_COALESCED_RANGE_BYTES / 2
+    let group: RangeGroup = RangeGroup { pack_id: pack_id.clone(), offset: 0, length: half, chunks: [] }
+    let fits: ChunkEntry = ChunkEntry { pack_id: pack_id.clone(), offset: half, length: MAX_COALESCED_RANGE_BYTES - half, uncompressed_len: 1, blob_hashes: [] }
+    let too_large: ChunkEntry = ChunkEntry { pack_id, offset: half, length: MAX_COALESCED_RANGE_BYTES - half + 1, uncompressed_len: 1, blob_hashes: [] }
+
+    // Act: check both boundary lengths.
+    let exact: Option<u64> = merged_range_length(group, fits, 0)
+    let over: Option<u64> = merged_range_length(group, too_large, 0)
+
+    // Assert: exactly 8 MiB coalesces and 8 MiB + 1 byte does not.
+    assert exact == .Some(MAX_COALESCED_RANGE_BYTES)
+    assert over is .None
+}

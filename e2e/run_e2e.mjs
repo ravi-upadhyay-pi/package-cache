@@ -154,6 +154,7 @@ function startServer(binary, port, workDir, extraArgs) {
   });
   return new Promise((resolveReady, reject) => {
     const timer = setTimeout(() => {
+      stopIfRunning(child);
       reject(new Error(`server did not start within ${READY_TIMEOUT_MS} ms:\n${state.stderr}`));
     }, READY_TIMEOUT_MS);
     const finish = (fn, value) => {
