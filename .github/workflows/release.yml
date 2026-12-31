@@ -25,7 +25,8 @@ jobs:
         env:
           POST_JOB_STATUS: ${{ job.status }}
       - run: weld build --out "${{ runner.temp }}/reapi-cache" //package_cache:package_cache
-      - run: "${{ runner.temp }}/reapi-cache" --help
+      - run: |
+          "${{ runner.temp }}/reapi-cache" --help
       - run: |
           node -e '
             const fs = require("node:fs");
