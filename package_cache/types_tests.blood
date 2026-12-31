@@ -37,8 +37,9 @@ test "RunSummary.format_returnsOneLine" {
         action_hits: 1, action_misses: 2, actions_skipped: 3, disk_hits: 4, network_hits: 5, blob_misses: 6, blobs_stored: 7,
         bytes_served: 8, demand_requested_bytes: 19, demand_unpacked_bytes: 38, packs_in_use: 9, packs_uploaded: 10,
         packs_combined: 23, packs_evicted: 16, validation_ms: 17, compaction_bytes_downloaded: 24,
-        compaction_bytes_uploaded: 25, index_bytes_loaded: 18, index_bytes_saved: 20, traffic, startup_ms: 21,
-        flush_ms: 15, peak_rss_bytes: .Some(22),
+        compaction_bytes_uploaded: 25, index_bytes_loaded: 18, index_bytes_saved: 20, batch_read_rpcs: 26,
+        single_digest_batch_reads: 27, find_missing_rpcs: 28, compress_ms: 29, upload_ms: 30, compaction_ms: 31,
+        index_save_ms: 32, traffic, startup_ms: 21, flush_ms: 15, peak_rss_bytes: .Some(22),
     }
 
     // Act: render it.
@@ -55,6 +56,8 @@ test "RunSummary.format_returnsOneLine" {
         "index: 18 B loaded, 20 B saved",
         "chunk util: 50% (19/38 B)",
         "validation: 17 ms cumulative",
+        "rpcs: 26 batch read (27 single), 28 find missing",
+        "timings: compress 29 ms, upload 30 ms, compaction 31 ms, index 32 ms",
         "startup: 21 ms",
         "flush: 15 ms",
         "peak rss: 22 B",

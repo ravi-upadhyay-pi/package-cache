@@ -1,5 +1,5 @@
-load("@rules_blood_proto//buck2:defs.bzl", "blood_proto_library")
-load("@rules_proto//buck2:defs.bzl", "proto_library")
+load("@rules_blood_proto//weld:defs.bzl", "blood_proto_library")
+load("@rules_proto//weld:defs.bzl", "proto_library")
 
 proto_library(
     name = "admin_proto",

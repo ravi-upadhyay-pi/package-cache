@@ -7,8 +7,14 @@ pub const EMPTY_BLOB_HASH: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b93
 /// Largest total blob size of one batch RPC. Clients stream blobs of this size or more.
 pub const MAX_BATCH_BYTES: u64 = 2 * 1024 * 1024
 
+/// Default maximum gap in KiB bridged when coalescing remote `Range` reads.
+pub const DEFAULT_MAX_RANGE_GAP_KIB: u64 = 512
+
+/// Default maximum gap in bytes bridged when coalescing remote `Range` reads.
+pub const DEFAULT_MAX_RANGE_GAP_BYTES: u64 = DEFAULT_MAX_RANGE_GAP_KIB * 1024
+
 /// Identity of a blob or an action: a lowercase SHA-256 hash and a length in bytes.
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Hash, std.Show)
 pub struct Digest {
     pub hash: str
     pub size: u64
@@ -62,6 +68,14 @@ pub struct RunSummary {
     pub compaction_bytes_uploaded: u64 = 0
     pub index_bytes_loaded: u64 = 0
     pub index_bytes_saved: u64 = 0
+    pub batch_read_rpcs: u64 = 0
+    pub single_digest_batch_reads: u64 = 0
+    pub find_missing_rpcs: u64 = 0
+    pub compress_ms: u64 = 0
+    /// Wall-clock time from the start of pack uploads until pack uploads finish.
+    pub upload_ms: u64 = 0
+    pub compaction_ms: u64 = 0
+    pub index_save_ms: u64 = 0
     pub traffic: gha_store.StoreStats = gha_store.StoreStats {}
     pub startup_ms: u64 = 0
     pub flush_ms: u64 = 0
@@ -79,8 +93,10 @@ pub fn RunSummary.format(summary: RunSummary) -> str {
     let compaction: str = "compaction: ${summary.compaction_bytes_downloaded} B down, ${summary.compaction_bytes_uploaded} B up"
     let index: str = "index: ${summary.index_bytes_loaded} B loaded, ${summary.index_bytes_saved} B saved"
     let util: str = format_chunk_util(summary.demand_requested_bytes, summary.demand_unpacked_bytes)
+    let rpcs: str = "rpcs: ${summary.batch_read_rpcs} batch read (${summary.single_digest_batch_reads} single), ${summary.find_missing_rpcs} find missing"
+    let timings: str = "timings: compress ${summary.compress_ms} ms, upload ${summary.upload_ms} ms, compaction ${summary.compaction_ms} ms, index ${summary.index_save_ms} ms"
     let peak: str = if summary.peak_rss_bytes is .Some(rss) { "${rss} B" } else { "n/a" }
-    "$actions; $blobs; $packs; $requests; $bytes; $compaction; $index; chunk util: $util; validation: ${summary.validation_ms} ms cumulative; startup: ${summary.startup_ms} ms; flush: ${summary.flush_ms} ms; peak rss: $peak"
+    "$actions; $blobs; $packs; $requests; $bytes; $compaction; $index; chunk util: $util; validation: ${summary.validation_ms} ms cumulative; $rpcs; $timings; startup: ${summary.startup_ms} ms; flush: ${summary.flush_ms} ms; peak rss: $peak"
 }
 
 priv fn format_chunk_util(requested: u64, unpacked: u64) -> str {

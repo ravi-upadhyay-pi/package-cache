@@ -1,8 +1,8 @@
-# `package-cache` Design
+# `reapi-cache` Design
 
 ## 1. Interface & Requirements
 
-A build tool (such as Buck2) runs build steps called **`action`s**, each identified by an **`action_hash`**. Every `action` reads and writes two REAPI v2 object types (many `blob`s and one `action_result` per `action`):
+A build tool (such as Weld) runs build steps called **`action`s**, each identified by an **`action_hash`**. Every `action` reads and writes two REAPI v2 object types (many `blob`s and one `action_result` per `action`):
 
 1. **`blob`** — opaque bytes addressed by SHA-256 **`blob_hash`** (with byte length `size`). A `blob` stores either:
    - one output file (or `stdout` / `stderr`), or
@@ -15,13 +15,13 @@ A build tool (such as Buck2) runs build steps called **`action`s**, each identif
 - `Tree { root: Directory, children: [Directory] }` — `root` is the top directory; `children` is a flat list of all descendant `Directory` values embedded inline in the same `blob`.
 - `Directory { files: [(name, blob_hash)], directories: [(name, sha256(Directory))] }` — `files` point to file `blob`s; `directories` hold hash pointers resolved against `Tree.children`.
 
-Two REAPI/Buck2 invariants govern correctness:
-- Buck2 populates `output_directories` via `tree_blob_hash` (`tree_digest`) and leaves `root_directory_digest = None`. Standalone `Directory` `blob`s do not occur for outputs.
-- Buck2 downloads most output `blob`s lazily after an `action_result` hit. If any referenced output file, `stdout_digest`, or `stderr_digest` returns `NOT_FOUND`, Buck2 aborts the build as unrecoverable (exit 2); if a `Tree` returns `NOT_FOUND`, the action fails. `package-cache` must therefore never return an `action_result` whose `blob`s are missing.
+Two REAPI/client invariants govern correctness:
+- Clients populate `output_directories` via `tree_blob_hash` (`tree_digest`) and leave `root_directory_digest = None`. Standalone `Directory` `blob`s do not occur for outputs.
+- Clients download output `blob`s lazily after an `action_result` hit. If any referenced output file, `stdout_digest`, or `stderr_digest` returns `NOT_FOUND`, the build aborts or fails the action; if a `Tree` returns `NOT_FOUND`, the action fails. `reapi-cache` must therefore never return an `action_result` whose `blob`s are missing.
 
 ### gRPC Server Interface
 
-`package-cache` serves **REAPI v2 over cleartext HTTP/2 gRPC** (`h2c`, no TLS) on `127.0.0.1`, implementing 9 RPCs across 5 services:
+`reapi-cache` serves **REAPI v2 over cleartext HTTP/2 gRPC** (`h2c`, no TLS) on `127.0.0.1`, implementing 9 RPCs across 5 services:
 
 | Service | RPCs | Role |
 |---|---|---|
@@ -32,35 +32,28 @@ Two REAPI/Buck2 invariants govern correctness:
 | `Admin` | `Flush` | Refuse new RPCs, wait for in-flight RPCs, persist new data (when writable), print/return the run summary, and exit. |
 
 - `cas` and `ByteStream` requests carry only `blob_hash` (and `size`) — no path and no `action_hash`.
-- `instance_name` prefixes are ignored. `QueryWriteStatus` is not called by Buck2 and returns `UNIMPLEMENTED`.
-- `BatchReadBlobs` returns overall `OK` with per-item `NOT_FOUND` for missing `blob`s. Transient remote failures return `UNAVAILABLE` (retried by Buck2 up to 5 times), never `NOT_FOUND`.
+- `instance_name` prefixes are ignored. `QueryWriteStatus` returns `UNIMPLEMENTED`.
+- `BatchReadBlobs` returns overall `OK` with per-item `NOT_FOUND` for missing `blob`s. Transient remote failures return `UNAVAILABLE` (retried by clients), never `NOT_FOUND`.
 - The empty `blob` (`e3b0c442...`, `size = 0`) is always treated as present without storing or fetching bytes.
 - Every uploaded `blob` is verified against its declared SHA-256 `blob_hash` before storage.
 - The server loads and validates its metadata **before** binding the TCP listening port, so a successful TCP connect signals readiness. `SIGTERM` stops the server without flushing.
 
 ### Transport Implementation
 
-Blood `v0.0.22`'s `pkg/grpc` server loop runs handlers synchronously (must not block, cannot finish calls from another thread) and caps streaming replies at 8 MiB (blocking `ByteStream.Read` for larger `blob`s). `package-cache` therefore reuses `pkg/grpc`'s public wire helpers (`parse_request_headers`, `Deframer`, `response_headers`, `response_trailers`) inside a blocking connection loop over `http.H2Socket.accept` with `H2Config.max_streams = 1`:
+Blood `v0.0.22`'s `pkg/grpc` server loop runs handlers synchronously (must not block, cannot finish calls from another thread) and caps streaming replies at 8 MiB (blocking `ByteStream.Read` for larger `blob`s). `reapi-cache` therefore reuses `pkg/grpc`'s public wire helpers (`parse_request_headers`, `Deframer`, `response_headers`, `response_trailers`) inside a blocking connection loop over `http.H2Socket.accept` with `H2Config.max_streams = 1`:
 - Pre-spawn $N$ worker tasks ($N > \text{max\_connections}$, e.g. $72$ for $64$) sharing one listening socket; each accepts a connection and handles one RPC at a time with ordinary blocking I/O.
 - `ByteStream.Read` writes up to the current HTTP/2 send window and waits via `poll_stream` for window updates, giving flow-control backpressure for arbitrarily large `blob`s. `ByteStream.Read` and `Write` stream directly from/to disk rather than buffering entire `blob`s in memory.
 
-Required Buck2 client config (must be written to `.buckconfig.local` before the Buck2 daemon starts):
+Required Weld client config (written to `.weld.local`):
 
-```ini
-[buck2_re_client]
-address = grpc://127.0.0.1:8980
-tls = false
-max_connections = 64
-max_concurrency_per_connection = 1
-grpc_keepalive_timeout_secs = 300
+```python
+remote_cache(address = "grpc://127.0.0.1:8980", upload = True, tls = False)
 ```
-
-`max_concurrency_per_connection = 1` gives parallelism across connections (default is $100$); `grpc_keepalive_timeout_secs = 300` prevents Buck2's default 30s ping / 10s timeout from dropping a connection waiting on a 50s remote retry.
 
 ### Scope
 
 - **In scope:** Standalone REAPI v2 gRPC cache backed by a chunked remote store (initial backend: GitHub Actions Cache v2).
-- **Out of scope:** Installing `buck2`, writing `.buckconfig.local`, and CI workflow wiring (owned by `setup-ci`).
+- **Out of scope:** Installing `weld`, writing `.weld.local`, and CI workflow wiring (owned by `setup-ci`).
 
 ---
 
@@ -104,16 +97,17 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 **Solution:**
 - **`chunk`** (compression and transfer unit): `zstd`-compressed concatenation of $\ge 1$ `blob`s. **`chunk_size_threshold`** $= 2\text{ MiB}$ is measured **before compression** (matching `max_batch_total_size_bytes`, so `size` $\ge 2\text{ MiB}$ unifies "large `blob`", "standalone `chunk`", and "`ByteStream`"):
   - Keep adding raw `blob`s while total uncompressed size $<$ `chunk_size_threshold`; when the next `blob` would reach or exceed it, close the non-empty `chunk`, concatenate its `blob`s, and run `zstd` **once** (not streamed per `blob`). Any single `blob` with `size` $\ge$ `chunk_size_threshold` forms a `chunk` by itself (no upper cap).
-- **`pack`** (storage unit = 1 GitHub Cache entry): concatenation of $\ge 1$ compressed `chunk`s. **`pack_size_threshold`** $= 32\text{ MiB}$ is measured **after compression**:
-  - Keep adding compressed `chunk`s while total compressed size $\le$ `pack_size_threshold`; a single `chunk` $>$ `pack_size_threshold` forms a `pack` by itself (matching `GhaStore`'s $32\text{ MiB}$ single-shot `PUT` boundary; bounded by runner RAM and the $10\text{ GiB}$ repo quota).
-- **Read-ahead:** Reading a `blob` downloads its `chunk` via one `get_range` call, decompresses it, and extracts every `blob` in that `chunk` into **`blobs/`** on disk. Later reads for other `blob`s in that `chunk` read from `blobs/` with $0$ network calls.
+- **`pack`** (storage unit = 1 GitHub Cache entry): concatenation of $\ge 1$ compressed `chunk`s. **`pack_size_threshold`** $= 96\text{ MiB}$ is measured **after compression**:
+  - Keep adding compressed `chunk`s while total compressed size $\le$ `pack_size_threshold`; a single `chunk` $>$ `pack_size_threshold` forms a `pack` by itself. `GhaStore` uploads `pack`s $\le 32\text{ MiB}$ with a single HTTP `PUT` and splits larger `pack`s into $16\text{ MiB}$ Azure blocks (`Put Block` + `Put Block List`).
+- **Read-ahead & gap-bridging `Range:` coalescing:** Reading a `blob` downloads its `chunk` via `get_range`, decompresses it, and extracts every `blob` in that `chunk` into **`blobs/`** on disk. Later reads for other `blob`s in that `chunk` read from `blobs/` with $0$ network calls. `BatchReadBlobs` coalesces sorted chunks in the same `pack` whose gap is at most `max_range_gap_bytes` (default $512\text{ KiB}$, configurable via `--max-range-gap-kib`, `0` = contiguous only) up to $8\text{ MiB}$ combined compressed bytes, slicing out only requested chunks and never decompressing skipped gap chunks.
 
 #### Threshold Criteria
 
 | Parameter | Default | Lower bound (too small) | Upper bound (too large) | When to adjust |
 |---|---:|---|---|---|
 | `chunk_size_threshold` | $2\text{ MiB}$ | More `Range:` RTTs ($\approx 40\text{ ms}$ each); bandwidth-delay product is $\sim 1\text{–}8\text{ MiB}$. | More wasted bytes on partial misses and higher `zstd` decode latency per fetch. | Let **utilization** $= \frac{\text{requested bytes}}{\text{downloaded bytes}}$. Raise ($4\text{–}8\text{ MiB}$) if `Range:` count dominates and utilization is high; lower ($0.5\text{–}1\text{ MiB}$) if utilization is low. |
-| `pack_size_threshold` | $32\text{ MiB}$ | More `pack`s $\implies$ more metadata API calls (approaches $\approx 100$/min `429` limit). | Exceeds `GhaStore`'s $32\text{ MiB}$ single-shot `PUT`; larger RAM buffer, retry cost, and LRU eviction blast radius. | Raise ($64\text{–}128\text{ MiB}$ with `GhaStore`'s single-shot limit) if total compressed cache exceeds $\sim 2\text{–}3\text{ GiB}$ ($100+$ `pack`s). |
+| `pack_size_threshold` | $96\text{ MiB}$ | More `pack`s $\implies$ more metadata API calls (approaches $\approx 100$/min `429` limit). | Larger RAM buffer, retry cost, and LRU eviction blast radius. | Raise ($128\text{–}256\text{ MiB}$) if total compressed cache exceeds many GiB ($100+$ `pack`s). |
+| `max_range_gap_bytes` | $512\text{ KiB}$ | More `Range:` RTTs when requested chunks sit across small gaps. | Downloads more skipped bytes between needed chunks. | Pass `--max-range-gap-kib 0` for strictly contiguous coalescing, or tune up/down from `range` count vs bytes downloaded. |
 
 ---
 
@@ -124,16 +118,16 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 **Solution:**
 - **`index`**: one `zstd`-compressed SQLite database loaded once at startup via `load_index()` ($\sim 2\text{–}3\text{ MiB}$ for $2.6\text{k}$ `action`s and $32\text{k}$ `blob`s), written fresh when a **`flush`** publishes (zero dead SQLite pages):
   - `meta(key -> value)` — stores `saved_day` (UTC day `unix / 86400` of the last published snapshot) to gate usage-only index uploads globally to at most once per cache per UTC day. The 7-day TTL therefore tracks **persisted observations**, not every access: later same-day hits can be discarded every day indefinitely unless a structural change publishes an index.
-  - `ac(action_id, action_hash -> data, last_used_unix)` — inline `action_result` bytes; loaded into memory ($0$ network calls on `GetActionResult`).
+  - `ac(action_id, action_hash -> data, last_used_unix)` — inline `action_result` bytes with 32-byte raw `BLOB` `action_hash` (no redundant `UNIQUE` index; duplicates are rejected on load) loaded into memory ($0$ network calls on `GetActionResult`).
   - `action_blobs(action_id, blob_id)` (`WITHOUT ROWID`) — exact integer foreign-key edges from each `action_result` to every non-empty `blob` it needs (files, `Tree` itself, nested `Tree` files, `stdout`, and `stderr`). Required `pack_id`s are derived in memory via `cas.chunk_id -> chunks.pack_id`.
   - `packs(pack_id -> size_bytes, no_gain_live_bytes, no_gain_merge_live)` — active `pack`s (no pack TTL; pack liveness comes strictly from `action_blobs` reachability). Nullable `no_gain_live_bytes` records the `est_live_bytes` at which a solo rewrite gave no benefit; nullable `no_gain_merge_live` records the `est_live_bytes` when a pack participated in a no-benefit multi-`pack` merge (without suppressing solo rewrites).
   - `chunks(chunk_id -> pack_id, offset, length, uncompressed_len)` — compressed byte slice and original uncompressed size of each `chunk` inside its `pack`. Preserving original `uncompressed_len` keeps holes in mixed `chunk`s valid across reloads and exposes dead bytes without extra columns.
-  - `cas(blob_id, blob_hash -> chunk_id, offset_in_chunk, length, package_dir, observed)` — byte slice of each `blob` inside its `chunk`, its minimal `package_dir` placement hint so maintenance never needs remote `Tree` reads, and a sticky `observed` boolean (`0`/`1`).
+  - `cas(blob_id, blob_hash -> chunk_id, offset_in_chunk, length, package_dir, observed)` — 32-byte raw `BLOB` `blob_hash` (no redundant `UNIQUE` index; duplicates are rejected on load), byte slice inside its `chunk`, its minimal `package_dir` placement hint so maintenance never needs remote `Tree` reads, and a sticky `observed` boolean (`0`/`1`).
 - **On-demand eviction validation (instead of validating the whole `index` at startup):**
   - Startup only downloads and decodes the `index` before binding the port.
   - Before `GetActionResult` returns a hit from the `index`, it derives that result's `pack_id`s from `action_blobs` in memory and validates only those `pack_id`s via `find_missing_packs`, outside all locks. Missing packs are evicted along with every `ac` row that references a removed `blob`; transient errors return `UNAVAILABLE`.
   - Same-run `action_result`s in memory are validated against their referenced blobs (expanding `Tree` blobs when needed) and their candidate remote `pack_ids`, so a newly recorded result relying on missing or evicted data is never served.
-  - `FindMissingBlobs` batches only the distinct remote `pack_ids` needed for the requested non-local digests, validates them through the same helper, and evicts missing packs so Buck2 re-uploads them.
+  - `FindMissingBlobs` batches only the distinct remote `pack_ids` needed for the requested non-local digests, validates them through the same helper, and evicts missing packs so the client re-uploads them.
 - **RPC paths:**
   - `GetActionResult(h)`: check new in-memory results and `ac`, validating derived required packs on demand (outside locks). On hit, set `ac.last_used_unix = now`. On miss, return `NOT_FOUND`; on transient lookup failure, return `UNAVAILABLE`.
   - `UpdateActionResult(h, bytes)`: upsert into in-memory `ac` with `last_used_unix = now`.
@@ -155,7 +149,7 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 
 **Problem:** Concurrent RPCs requesting `blob`s in the same `chunk` miss `blobs/` simultaneously and issue duplicate `get_range` calls.
 
-**Solution:** Maintain `in_flight_chunks` keyed by `ChunkId`. The first request calls `get_range` and unpacks all `blob`s of the `chunk` into `blobs/`; concurrent requests for the same `ChunkId` wait until that download has finished, then read from `blobs/`.
+**Solution:** Track `in_flight_chunks` keyed by `ChunkId` with unique claim IDs and `WaitFlag` waiters (never holding mutexes across I/O or waits). The first request claims the `chunk`(s) (coalescing nearby chunks in `BatchReadBlobs`), fetches and unpacks them into `blobs/`, and wakes waiters; concurrent single-chunk or overlapping multi-chunk requests wait for in-flight claims rather than issuing duplicate `get_range` calls.
 
 ---
 
@@ -165,9 +159,13 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 
 **Solution:**
 - **Hash $\to$ path recovery (at `flush`):** Decode each new `action_result` and each referenced `Tree` `blob` using `bproto`-generated decoders (`ActionResult.decode`, `Tree.decode`) — reusing the same decode pass that resolves `action_blobs` — to map each `blob_hash` $\to$ `(package_dir, action_id)`:
-  - `package_dir` is the Buck2 package directory stripped from `path` (e.g. `buck-out/v2/gen/root/.../crates/graph/libgraph.rlib` $\to$ `crates/graph`).
-  - Every file `blob_hash` in `Tree.root.files` and `Tree.children[*].files`, plus `tree_blob_hash` itself, inherits its directory entry's `(package_dir, action_id)`.
-  - `stdout_digest` and `stderr_digest` inherit the `action`'s primary `package_dir`.
+  - `package_dir` is stripped from a canonical Weld, Buck2, or Bazel output path:
+    - Weld: `weld-out/gen/<cfg_hash8>/<repo_hash8>/<depth>/<pkg...>/<target>/<short_path>` $\to$ `<repo_hash8>/<pkg...>` (or `<repo_hash8>` for `0/_root`).
+    - Buck2: `buck-out/<iso>/<gen|art>/<cell>/[<16-hex-cfg>/]<pkg...>/__<target>__/<file>` $\to$ `<cell>/<pkg...>` (or `<cell>`).
+    - Bazel: `bazel-out/<cfg>/bin/[external/<repo>/]<pkg...>/<file>` $\to$ `<repo>/<pkg...>`, `<repo>`, or `<pkg...>`.
+  - Every file `blob_hash` in `Tree.root.files` and `Tree.children[*].files` inherits its directory entry's `(package_dir, action_id)`.
+  - `Tree` blobs themselves use `TREE_PACKAGE_DIR = ":trees"` (which cannot collide with real Weld, Buck2, or Bazel package paths) so tree metadata packs separately from regular output files.
+  - `stdout_digest` and `stderr_digest` inherit the action's first `output_file` or `output_directory` `package_dir` (falling back to `"_misc"` only when neither exists).
   - Staged `blob`s absent from all new `action_result`s map to `("_misc", 0)`.
 - **Single-sort grouping:** Sort staged `blob`s lexicographically by:
   ```text
@@ -187,15 +185,15 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 **Solution:**
 - At `flush` (after Stage 2 exact index GC, independently of the daily usage gate):
   - For each `pack`, derive `transfer_bytes` (sum of surviving `chunk.length`), `est_live_bytes` (sum of overflow-safe `chunk.length * live_uncomp / uncompressed_len`, floored so real holes keep `est_dead_bytes >= 1`), and `est_dead_bytes = size_bytes - est_live_bytes`. Wholly dead `chunk`s were already removed by GC and are never downloaded.
-  - Eligible `pack`s have `0 < transfer_bytes <= 32 MiB` and either `size_bytes < 8 MiB` or `est_dead_bytes > 0`.
-  - Sort eligible `pack`s once with fresh merge candidates first: clean-backlog mode (`dirty_count == 0`) uses `(is_fresh_merge DESC, transfer_bytes ASC, est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC)` so a high-transfer low-live `pack` cannot block feasible clean-backlog pairs; dirty-seeded fills retain `(is_fresh_merge DESC, est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC)`. Because `est_live_bytes <= transfer_bytes` per `pack`, bounding `transfer_bytes <= 32 MiB` bounds estimated live bytes too. A dirty `pack` is solo-eligible unless `no_gain_live_bytes` is `Some(prev)` with `est_live_bytes >= prev`. If any solo-eligible dirty `pack` exists, seed the batch with `Clock.now() % dirty_count` so transient failures cannot monopolize selection across runs; otherwise run only when clean small `pack`s exceed 8.
+  - Eligible `pack`s have `0 < transfer_bytes <= 96 MiB` and either `size_bytes < 8 MiB` or `est_dead_bytes > 0`.
+  - Sort eligible `pack`s once with fresh merge candidates first: clean-backlog mode (`dirty_count == 0`) uses `(is_fresh_merge DESC, transfer_bytes ASC, est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC)` so a high-transfer low-live `pack` cannot block feasible clean-backlog pairs; dirty-seeded fills retain `(is_fresh_merge DESC, est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC)`. Because `est_live_bytes <= transfer_bytes` per `pack`, bounding `transfer_bytes <= 96 MiB` bounds estimated live bytes too. A dirty `pack` is solo-eligible unless `no_gain_live_bytes` is `Some(prev)` with `est_live_bytes >= prev`. If any solo-eligible dirty `pack` exists, seed the batch with `Clock.now() % dirty_count` so transient failures cannot monopolize selection across runs; otherwise run only when clean small `pack`s exceed 8.
   - Multi-`pack` batches require at least one fresh merge candidate (`no_gain_merge_live` is `None` or `est_live_bytes < prev`) so unchanged failed merges never reform; the fill loop breaks before marked candidates if none is fresh, leaving a solo-eligible dirty seed to run solo.
   - Marked no-gain `pack`s remain eligible to be absorbed in multi-`pack` merges with fresh candidates and become solo-eligible again automatically once more bytes die (`est_live_bytes < prev`).
-  - Add more eligible `pack`s from the same sorted list while `selected <= 16` and `transfer_bytes <= 32 MiB`.
-  - Collect live `blob`s strictly from the in-memory `index` (`action_blobs`, `cas.package_dir`, `cas.observed`) — **zero remote `Tree` reads**.
-  - Compress and verify outputs before uploading: if any draft exceeds `32 MiB` or draft count exceeds input count (rejecting `1 -> 2`), treat as deterministic no-benefit (`.None`). A single-`pack` rewrite commits only if `output_bytes < old_size_bytes` (otherwise records `no_gain_live_bytes` once); multi-`pack` merges commit if `drafts.len() < selected.len() || output_bytes < old_size_bytes` (otherwise records `no_gain_merge_live` on participants without marking solo rewrites).
+  - Add more eligible `pack`s from the same sorted list while `selected <= 16` and `transfer_bytes <= 96 MiB`.
+  - Collect live `blob`s strictly from the in-memory `index` (`action_blobs`, `cas.package_dir`, `cas.observed`) — **zero remote `Tree` reads**. Unneeded blobs in holey chunks are discarded per group immediately, blobs `>= 2 MiB` spill to `blobs/`, and in-memory buffering is capped at `128 MiB`.
+  - Compress and verify outputs before uploading: if any draft exceeds `96 MiB` or draft count exceeds input count (rejecting `1 -> 2`), treat as deterministic no-benefit (`.None`). A single-`pack` rewrite commits only if `output_bytes < old_size_bytes` (otherwise records `no_gain_live_bytes` once); multi-`pack` merges commit if `drafts.len() < selected.len() || output_bytes < old_size_bytes` (otherwise records `no_gain_merge_live` on participants without marking solo rewrites).
   - Upload via `put_pack` and call `replace_packs` (preserving `package_dir` and `observed`; `action_blobs` stays valid without rewriting `ac`). A `put_pack` or read failure during compaction aborts only compaction and leaves the old `pack`s intact so the rest of `flush` still succeeds.
-  - Limits: dirty `pack`s whose live surviving `chunk`s exceed `32 MiB` are skipped; a solo dirty `pack` whose rewrite does not shrink bytes (or expands past `32 MiB`) saves `no_gain_live_bytes` once and stops retrying solo until more bytes die or a fresh multi-`pack` merge absorbs it; fully live `>= 8 MiB` `pack`s are untouched.
+  - Limits: dirty `pack`s whose live surviving `chunk`s exceed `96 MiB` are skipped; a solo dirty `pack` whose rewrite does not shrink bytes (or expands past `96 MiB`) saves `no_gain_live_bytes` once and stops retrying solo until more bytes die or a fresh multi-`pack` merge absorbs it; fully live `>= 8 MiB` `pack`s are untouched.
 
 ---
 
@@ -213,15 +211,15 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 |---|---|
 | `load_index` returns `Ok(None)` (cold repo) or corrupt SQLite/zstd | Start with empty `index`; allow `save_index` on `flush`. |
 | `load_index` returns `Err(Unavailable)` (transient outage) | Start with empty `index`; **disable `save_index`** on `flush` so a healthy remote `index` is never overwritten. |
-| `pack` evicted (`404`) before first lookup | `GetActionResult` and `FindMissingBlobs` validate only the needed `pack_id`s on demand, remove missing `pack`s and referencing `ac` rows, and let Buck2 rebuild or re-upload cleanly. |
-| `pack` evicted (`404`) after validation | Rare race if a concurrent job exhausts the $10\text{ GiB}$ quota mid-build. Drop the `pack` locally and return `NOT_FOUND`; Buck2 may abort if it already accepted the `ac` hit. |
+| `pack` evicted (`404`) before first lookup | `GetActionResult` and `FindMissingBlobs` validate only the needed `pack_id`s on demand, remove missing `pack`s and referencing `ac` rows, and let the client rebuild or re-upload cleanly. |
+| `pack` evicted (`404`) after validation | Rare race if a concurrent job exhausts the $10\text{ GiB}$ quota mid-build. Drop the `pack` locally and return `NOT_FOUND`; the client may abort if it already accepted the `ac` hit. |
 | Signed Azure URL expires (`403`) | `GhaStore.get_range` refreshes the signed URL once via the metadata API and retries the `Range:` GET. |
-| GitHub metadata API `429` or transient 5xx | `GhaStore` retries with backoff (up to 50s on `429`). Unrecovered failures return gRPC `UNAVAILABLE` (retried by Buck2 up to 5 times). |
+| GitHub metadata API `429` or transient 5xx | `GhaStore` retries with backoff (up to 50s on `429`). Unrecovered failures return gRPC `UNAVAILABLE` (retried by clients). |
 | Daemon crashes or receives `SIGTERM` before `flush` | Previous remote `index` remains intact and uncorrupted; uncommitted `staging/` writes are lost. |
 | `put_pack` finds its key already taken | `PackId` is the SHA-256 of the `pack`, so an existing `pack` has the same bytes and is used. If `find_missing_packs` says that it was reserved but never uploaded, `flush` fails and no `index` refers to it. |
 | `chunk` does not match its hashes or size | Drop the `pack` locally, as if it had been evicted. |
 | Concurrent `main` jobs flush simultaneously | `save_index` is last-writer-wins; the losing job's `pack`s become unreferenced and expire via GitHub's 7-day LRU. Use a workflow `concurrency` group on `main` to avoid wasted flushes. |
-| `Admin.Flush` fails (e.g. upload error) | `package-cache flush` prints the error and exits non-zero; the CI `post` hook emits a warning rather than failing a passing build. |
+| `Admin.Flush` fails (e.g. upload error) | `reapi-cache flush` prints the error and exits non-zero; the CI `post` hook emits a warning rather than failing a passing build. |
 
 ---
 
@@ -233,4 +231,4 @@ All compression uses Blood's built-in `std.compress.zstd` (measured at $236\text
 - **Metadata lookup ceiling:** On-demand validation skips unrequested `pack`s and caches signed URLs, running sequentially per RPC with a global cap of 8 concurrent pack lookups across all RPCs (a single cold batch referencing many distinct uncached `pack`s therefore pays sequential metadata RTTs once before their URLs are cached). Stage 5 `compaction` bounds small `pack`s to $\le 8$, keeping total `pack`s small (typically $\sim 15\text{–}25$); a multi-GiB cache should raise `pack_size_threshold` to stay well below GitHub's $\approx 100$/min limit.
 - **Why not `bazel-remote` in front of an HTTP proxy?** Adds a second binary/daemon, duplicates every `blob` on local disk, and defaults to per-`blob` `/cas.v2` zstd framing.
 - **Why not `pkg/grpc`'s built-in server?** Synchronous non-blocking handlers cannot wait on `get_range` without stalling other calls on the connection, and server streaming is capped at $8\text{ MiB}$.
-- **Why not cross-`chunk` range coalescing inside `BatchReadBlobs`?** Buck2 batches downloads per action, which Stage 4 already co-locates in one `chunk`. Because `chunk`s are stored contiguously by `package_dir`, zero-delay coalescing can be added later if the summary shows frequent adjacent `Range:` calls.
+- **Gap-bridging `Range:` coalescing:** Implemented inside `BatchReadBlobs` (default `512 KiB` gap bridged via `--max-range-gap-kib`, capped at `8 MiB` total range). Skipped gap chunks are sliced around and never decompressed.

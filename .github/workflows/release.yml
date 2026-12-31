@@ -19,16 +19,26 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+      - uses: ravi-upadhyay-pi/setup-ci/weld@main
         with:
-          cache-key-prefix: buck2-re-release
-      - run: cp "$(buck2 build //package_cache:package_cache --show-full-simple-output)" package-cache
-      - run: ./package-cache --help
-      - run: gzip -9 -n -c package-cache > package-cache-${{ matrix.platform }}.gz
+          cache-key-prefix: weld-reapi-cache-release
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+      - run: weld build --out "${{ runner.temp }}/reapi-cache" //package_cache:package_cache
+      - run: "${{ runner.temp }}/reapi-cache" --help
+      - run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const zlib = require("node:zlib");
+            const bin = path.join(process.env.RUNNER_TEMP, "reapi-cache");
+            const gz = path.join(process.env.RUNNER_TEMP, "reapi-cache-${{ matrix.platform }}.gz");
+            fs.writeFileSync(gz, zlib.gzipSync(fs.readFileSync(bin), { level: 9 }));
+          '
       - uses: actions/upload-artifact@v4
         with:
-          name: package-cache-${{ matrix.platform }}
-          path: package-cache-${{ matrix.platform }}.gz
+          name: reapi-cache-${{ matrix.platform }}
+          path: ${{ runner.temp }}/reapi-cache-${{ matrix.platform }}.gz
           if-no-files-found: error
   # A manual run on another branch only builds.
   publish:
@@ -41,9 +51,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: package-cache-*
+          pattern: reapi-cache-*
           merge-multiple: true
-          path: dist
-      - run: release/publish.sh dist
+          path: ${{ runner.temp }}/dist
+      - run: node release/publish.mjs "${{ runner.temp }}/dist"
         env:
           GH_TOKEN: ${{ github.token }}

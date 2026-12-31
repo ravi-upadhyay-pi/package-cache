@@ -5,7 +5,7 @@ namespace package_cache
 pub const CHUNK_SIZE_THRESHOLD: u64 = MAX_BATCH_BYTES
 
 /// Largest pack after compression, unless a single chunk is larger.
-pub const PACK_SIZE_THRESHOLD: u64 = 32 * 1024 * 1024
+pub const PACK_SIZE_THRESHOLD: u64 = 96 * 1024 * 1024
 
 /// A blob to pack and where it comes from.
 @derive(std.Eq, std.Show)

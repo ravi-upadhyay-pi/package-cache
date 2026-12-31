@@ -5,7 +5,7 @@
 namespace package_cache
 
 /// Connections served at once. More connections than this wait without being answered.
-pub const SERVER_TASKS: u64 = 72
+pub const SERVER_TASKS: u64 = 128
 
 /// Largest request message. Batches of tiny blobs are mostly digests, so this exceeds the blob limit.
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024
@@ -28,7 +28,7 @@ pub struct PeerGone {}
 
 /// Accepts and serves connections one after another. Returns only after a flush.
 pub fn serve_connections(engine: Engine, gate: CallGate, listener: std.os.Fd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     loop {
         let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
         let .Some(peer) = move accepted else {
@@ -44,7 +44,7 @@ pub fn serve_connections(engine: Engine, gate: CallGate, listener: std.os.Fd)
 
 /// Serves calls from one client until it disconnects or flushes the cache.
 pub fn serve_connection(engine: Engine, gate: CallGate, move peer: std.os.Fd) -> ConnectionEnd
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     let connection: Connection = Connection.accept(move peer) catch { PeerGone {} => return .PeerClosed }
     defer Connection.close(move connection)
     loop {
@@ -57,7 +57,7 @@ pub fn serve_connection(engine: Engine, gate: CallGate, move peer: std.os.Fd) ->
 
 /// Serves one call and returns whether it was a flush.
 priv fn serve_next_call(engine: Engine, gate: CallGate, mut connection: Connection) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } fails { PeerGone } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { PeerGone } {
     let path: str = connection.receive_call() catch {
         PeerGone {} => fail PeerGone {},
         status => {
@@ -83,7 +83,7 @@ priv fn serve_next_call(engine: Engine, gate: CallGate, mut connection: Connecti
 }
 
 priv fn answer_call(engine: Engine, mut connection: Connection, path: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } fails { PeerGone } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { PeerGone } {
     let status: grpc.Status = try {
         handle_call(engine, mut connection, path)?
         grpc.Status.ok()

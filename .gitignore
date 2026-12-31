@@ -1,1 +1,3 @@
-buck-out/
+weld-out/
+.weld.local
+.weld-ci/

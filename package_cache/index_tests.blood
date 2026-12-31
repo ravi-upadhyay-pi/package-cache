@@ -7,6 +7,10 @@ priv fn pack_id(value: str) -> gha_store.PackId {
     gha_store.PackId { value: value.clone() }
 }
 
+priv fn hex_hash(label: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(label))
+}
+
 priv fn pack_set(values: [str]) -> Set<gha_store.PackId> {
     let ids: Set<gha_store.PackId> = Set.new()
     for value in values {
@@ -212,7 +216,7 @@ priv fn add_random_pack(mut index: Index, mut model: IndexModel, mut tape: std.T
     for _ in 0..tape.uint_span(1, 2) {
         let chunk: Vec<Digest> = []
         for _ in 0..tape.uint_span(1, 3) {
-            let hash: str = model.next_name("blob")
+            let hash: str = hex_hash(model.next_name("blob"))
             let dir: str = "pkg-${tape.pick(3)}"
             dirs.insert(hash.clone(), dir.clone())
             model.package_dirs.insert(hash.clone(), dir)
@@ -230,7 +234,7 @@ priv fn add_random_action(mut index: Index, mut model: IndexModel, mut coverage:
     let stored: Vec<Digest> = model.blobs()
     if stored.is_empty() { return }
     let blobs: Vec<Digest> = [stored[tape.pick(stored.len())].clone() for _ in 0..tape.uint_span(1, 3)]
-    let name: str = model.next_name("action")
+    let name: str = hex_hash(model.next_name("action"))
     let .Some(blob_hashes) = index.resolve_action_blobs(blobs.view_of()) else { return }
     let _ = index.add_action_result(name, std.bytes.of_str(name), blob_hashes, model.now_unix)
     model.actions.insert(name.clone(), ModelAction { blobs, last_used_unix: model.now_unix })
@@ -298,17 +302,23 @@ test "Index.decode_encodedIndex_returnsEqualIndex" {
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
         let index: Index = Index {}
+        let hash_a: str = hex_hash("a")
+        let hash_b: str = hex_hash("b")
+        let hash_c: str = hex_hash("c")
+        let hash_p2: str = hex_hash("p2")
+        let action_hash: str = hex_hash("action")
+        let empty_action_hash: str = hex_hash("no outputs")
         let draft: PackDraft = PackDraft {}
-        draft.append(b"first", [Digest { hash: "a", size: 10 }, Digest { hash: "b", size: 20 }])
-        draft.append(b"second", [Digest { hash: "c", size: 5_000_000_000 }])
+        draft.append(b"first", [Digest { hash: hash_a.clone(), size: 10 }, Digest { hash: hash_b.clone(), size: 20 }])
+        draft.append(b"second", [Digest { hash: hash_c.clone(), size: 5_000_000_000 }])
         let dirs: Map<str, str> = Map.new()
-        dirs.insert("a", "pkg/one")
-        dirs.insert("b", "pkg/two")
-        dirs.insert("c", "pkg/big")
+        dirs.insert(hash_a.clone(), "pkg/one")
+        dirs.insert(hash_b.clone(), "pkg/two")
+        dirs.insert(hash_c.clone(), "pkg/big")
         index.add_pack(UploadedPack { pack_id: pack_id("p1"), size_bytes: draft.bytes.len(), chunks: draft.chunks }, dirs)
-        add_pack(mut index, "p2")
-        let _ = index.add_action_result("action", b"\x00\xff\x00", ["p2", "a", "a", "c"], 300)
-        let _ = index.add_action_result("no outputs", b"x", [], 300)
+        add_pack(mut index, hash_p2)
+        let _ = index.add_action_result(action_hash, b"\x00\xff\x00", [hash_p2.clone(), hash_a.clone(), hash_a.clone(), hash_c.clone()], 300)
+        let _ = index.add_action_result(empty_action_hash, b"x", [], 300)
 
         // Act: encode and decode it.
         let path: str = "${directory.path()}/index.sqlite"
@@ -316,10 +326,12 @@ test "Index.decode_encodedIndex_returnsEqualIndex" {
         let decoded: Index = Index.decode(encoded.view_of(), path)?
 
         // Assert: nothing changed, package hints persisted, and no file is left.
+        let expected_hashes: Vec<str> = [hash_a.clone(), hash_c.clone(), hash_p2]
+        expected_hashes.sort()
         assert decoded == index
-        assert decoded.blobs.get("a")?.package_dir == "pkg/one"
-        assert decoded.blobs.get("c")?.package_dir == "pkg/big"
-        assert decoded.action_results.get("action")?.blob_hashes == ["a", "c", "p2"]
+        assert decoded.blobs.get(hash_a)?.package_dir == "pkg/one"
+        assert decoded.blobs.get(hash_c)?.package_dir == "pkg/big"
+        assert decoded.action_results.get(action_hash)?.blob_hashes == expected_hashes
         assert std.sys.Fs.list(directory.path())?.is_empty()
     }
 }
@@ -346,7 +358,7 @@ test "Index.encode_actionResultWithUnknownBlob_fails" {
         defer std.r#test.TempDir.close(move directory) ?? ()
         let path: str = "${directory.path()}/index.sqlite"
         let index: Index = Index {}
-        let _ = index.add_action_result("action", b"x", ["gone"], 1)
+        let _ = index.add_action_result(hex_hash("action"), b"x", [hex_hash("gone")], 1)
 
         // Act: encode it.
         let encoded: Result<Vec<u8>, IndexError> = try index.encode(path)
@@ -372,8 +384,9 @@ test "Index.decode_unknownActionBlobForeignKeys_fails" {
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
         let index: Index = Index {}
-        add_pack(mut index, "a")
-        let _ = index.add_action_result("act", b"x", ["a"], 1)
+        let hash_a: str = hex_hash("a")
+        add_pack(mut index, hash_a)
+        let _ = index.add_action_result(hex_hash("act"), b"x", [hash_a], 1)
         let src_path: str = "${directory.path()}/src.sqlite"
         let dst_path: str = "${directory.path()}/dst.sqlite"
         let base_db: Vec<u8> = std.compress.zstd.decompress(index.encode(src_path)?.view_of(), 1024 * 1024)?
@@ -395,10 +408,12 @@ test "Index.decode_overlappingBlobsInChunk_fails" {
         defer std.r#test.TempDir.close(move directory) ?? ()
         let path: str = "${directory.path()}/index.sqlite"
         let index: Index = Index {}
+        let hash_a: str = hex_hash("a")
+        let hash_b: str = hex_hash("b")
         let draft: PackDraft = PackDraft {}
-        draft.append(b"compressed", [Digest { hash: "a", size: 10 }, Digest { hash: "b", size: 10 }])
+        draft.append(b"compressed", [Digest { hash: hash_a, size: 10 }, Digest { hash: hash_b.clone(), size: 10 }])
         index.add_pack(UploadedPack { pack_id: pack_id("p"), size_bytes: draft.bytes.len(), chunks: draft.chunks }, Map.new())
-        index.blobs.insert("b", BlobEntry { chunk_id: ChunkId { value: 1 }, offset_in_chunk: 5, length: 10, package_dir: UNKNOWN_PACKAGE_DIR })
+        index.blobs.insert(hash_b, BlobEntry { chunk_id: ChunkId { value: 1 }, offset_in_chunk: 5, length: 10, package_dir: UNKNOWN_PACKAGE_DIR })
         let encoded: Vec<u8> = index.encode(path)?
 
         // Act: decode it.
@@ -416,7 +431,7 @@ test "Index.decode_blobWithUnknownChunk_fails" {
         defer std.r#test.TempDir.close(move directory) ?? ()
         let path: str = "${directory.path()}/index.sqlite"
         let index: Index = Index {}
-        add_pack(mut index, "a")
+        add_pack(mut index, hex_hash("a"))
         let _ = index.chunks.remove(ChunkId { value: 1 })
         let encoded: Vec<u8> = index.encode(path)?
 
@@ -428,14 +443,14 @@ test "Index.decode_blobWithUnknownChunk_fails" {
     }
 }
 
-test "Index.locate_otherSize_returnsNone" {
+test "Index.locateChunk_otherSize_returnsNone" {
     // Arrange: an index with a blob of ten bytes.
     let index: Index = Index {}
     add_pack(mut index, "blob")
 
     // Act and assert: only the right size finds it.
-    assert index.locate(Digest { hash: "blob", size: 10 }).is_some()
-    assert index.locate(Digest { hash: "blob", size: 11 }) is .None
+    assert index.locate_chunk(Digest { hash: "blob", size: 10 }).is_some()
+    assert index.locate_chunk(Digest { hash: "blob", size: 11 }) is .None
 }
 
 test "Index.resolveAndPacksForBlobs_unknownBlob_returnsNone" {
@@ -533,16 +548,20 @@ test "Index.prune_sharedBlobTreeAndMixedChunk_exactGcAndDeadSpaceSurviveReload" 
         let path: str = "${directory.path()}/index.sqlite"
         let index: Index = Index {}
         let now: i64 = 100 * DAY
+        let dead_hash: str = hex_hash("dead")
+        let shared_tree_hash: str = hex_hash("shared-tree")
+        let wholly_dead_hash: str = hex_hash("wholly-dead")
+        let orphan_hash: str = hex_hash("orphan")
         let draft: PackDraft = PackDraft {}
-        draft.append(b"0123456789", [Digest { hash: "dead", size: 30 }, Digest { hash: "shared-tree", size: 70 }])
-        draft.append(b"dead-chunk", [Digest { hash: "wholly-dead", size: 20 }])
+        draft.append(b"0123456789", [Digest { hash: dead_hash.clone(), size: 30 }, Digest { hash: shared_tree_hash.clone(), size: 70 }])
+        draft.append(b"dead-chunk", [Digest { hash: wholly_dead_hash.clone(), size: 20 }])
         let dirs: Map<str, str> = Map.new()
-        dirs.insert("shared-tree", "pkg/tree")
+        dirs.insert(shared_tree_hash.clone(), "pkg/tree")
         index.add_pack(UploadedPack { pack_id: pack_id("kept"), size_bytes: draft.bytes.len(), chunks: draft.chunks }, dirs)
-        index.record_read("shared-tree")
-        add_pack(mut index, "orphan")
-        let _ = index.add_action_result("old", b"x", ["dead", "shared-tree", "wholly-dead"], now - 8 * DAY)
-        let _ = index.add_action_result("live", b"x", ["shared-tree"], now)
+        index.record_read(shared_tree_hash)
+        add_pack(mut index, orphan_hash)
+        let _ = index.add_action_result(hex_hash("old"), b"x", [dead_hash, shared_tree_hash.clone(), wholly_dead_hash], now - 8 * DAY)
+        let _ = index.add_action_result(hex_hash("live"), b"x", [shared_tree_hash.clone()], now)
 
         // Act: prune and reload the index.
         let changed: bool = index.prune(now)
@@ -555,10 +574,10 @@ test "Index.prune_sharedBlobTreeAndMixedChunk_exactGcAndDeadSpaceSurviveReload" 
         assert before_space == after_space
         assert after_space == PackSpace { size_bytes: 20, transfer_bytes: 10, est_live_bytes: 7, est_dead_bytes: 13 }
         assert reloaded.packs.keys() == [pack_id("kept")]
-        assert reloaded.blobs.keys() == ["shared-tree"]
-        assert reloaded.blobs.get("shared-tree")?.offset_in_chunk == 30
-        assert reloaded.blobs.get("shared-tree")?.observed
-        assert reloaded.blobs.get("shared-tree")?.package_dir == "pkg/tree"
+        assert reloaded.blobs.keys() == [shared_tree_hash.clone()]
+        assert reloaded.blobs.get(shared_tree_hash)?.offset_in_chunk == 30
+        assert reloaded.blobs.get(shared_tree_hash)?.observed
+        assert reloaded.blobs.get(shared_tree_hash)?.package_dir == "pkg/tree"
         assert reloaded.chunks.len() == 1
         assert reloaded.chunks.get(ChunkId { value: 1 })?.uncompressed_len == 100
         assert reloaded.chunks.get(ChunkId { value: 1 })?.length == 10
@@ -631,13 +650,15 @@ test "Index.encodeDecode_preservesSavedDayAndUnchangedAddActionResultReturnsFals
         defer std.r#test.TempDir.close(move directory) ?? ()
         let database_path: str = "${directory.path()}/index.sqlite"
         let index: Index = Index {}
-        add_pack(mut index, "p")
-        let first_add: bool = index.add_action_result("a", b"v", ["p"], 10 * DAY)
-        let same_add: bool = index.add_action_result("a", b"v", ["p"], 10 * DAY + 5)
+        let blob_hash: str = hex_hash("p")
+        let action_hash: str = hex_hash("a")
+        add_pack(mut index, blob_hash)
+        let first_add: bool = index.add_action_result(action_hash, b"v", [blob_hash.clone()], 10 * DAY)
+        let same_add: bool = index.add_action_result(action_hash, b"v", [blob_hash.clone()], 10 * DAY + 5)
         index.mark_saved(10 * DAY)
-        let marked: bool = index.mark_pack_no_gain(pack_id("p"), 0)
+        let marked: bool = index.mark_pack_no_gain(pack_id(blob_hash), 0)
         let merge_live: Map<gha_store.PackId, u64> = Map.new()
-        merge_live.insert(pack_id("p"), 10)
+        merge_live.insert(pack_id(blob_hash), 10)
         let merge_marked: bool = index.mark_packs_merge_no_gain(merge_live)
 
         // Act: round-trip the index.
@@ -646,8 +667,8 @@ test "Index.encodeDecode_preservesSavedDayAndUnchangedAddActionResultReturnsFals
         // Assert: saved_day, Some(0) solo marker, and merge marker persisted without colliding with None, and identical upsert returned false.
         assert first_add && !same_add && marked && merge_marked
         assert decoded.saved_day == 10
-        assert decoded.packs.get(pack_id("p"))?.no_gain_live_bytes == .Some(0)
-        assert decoded.packs.get(pack_id("p"))?.no_gain_merge_live == .Some(10)
+        assert decoded.packs.get(pack_id(blob_hash))?.no_gain_live_bytes == .Some(0)
+        assert decoded.packs.get(pack_id(blob_hash))?.no_gain_merge_live == .Some(10)
         assert !decoded.needs_usage_save(10 * DAY + 100)
         assert decoded.needs_usage_save(11 * DAY)
     }
@@ -681,5 +702,58 @@ test "Index.anyMethod_randomSteps_matchesModel" {
         assert coverage.actions_added > 0 && coverage.actions_evicted > 0
         assert coverage.blobs_read > 0 && coverage.packs_replaced > 0 && coverage.pack_ids_reused > 0
         assert coverage.blobs_pruned > 0 && coverage.holes_created > 0 && coverage.reloads > 0
+    }
+}
+
+test "Index.encode_schema_dropsUniqueHashIndexesAndStoresRawBlobs" {
+    provide { std.sys.Host } {
+        // Arrange: an index with one blob and one action.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let path: str = "${directory.path()}/inspect.sqlite"
+        let index: Index = Index {}
+        let blob_hash: str = hex_hash("raw-blob")
+        add_pack(mut index, blob_hash)
+        let _ = index.add_action_result(hex_hash("raw-action"), b"payload", [blob_hash], 42)
+        let db_bytes: Vec<u8> = std.compress.zstd.decompress(index.encode(path)?.view_of(), 1024 * 1024)?
+        std.sys.Fs.write_atomic(path, db_bytes.view_of())?
+
+        // Act: inspect sqlite_master autoindexes and stored hash column types/lengths.
+        let db: bsqlite.Database = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let auto_indexes: bsqlite.RowSet = db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('ac', 'cas')")?
+        let ac_hash_info: bsqlite.RowSet = db.query("SELECT typeof(action_hash), length(action_hash) FROM ac")?
+        let cas_hash_info: bsqlite.RowSet = db.query("SELECT typeof(blob_hash), length(blob_hash) FROM cas")?
+
+        // Assert: neither table has a secondary index, and both store 32-byte raw blobs.
+        assert auto_indexes.len() == 0
+        assert text_at(ac_hash_info, 0, 0)? == "blob" && integer_at(ac_hash_info, 0, 1)? == 32
+        assert text_at(cas_hash_info, 0, 0)? == "blob" && integer_at(cas_hash_info, 0, 1)? == 32
+    }
+}
+
+test "Index.decode_invalidHashBlobLengthOrType_fails" {
+    provide { std.sys.Host } {
+        // Arrange: a valid encoded index mutated to hold a short BLOB hash, a TEXT hash, and a duplicate hash.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let index: Index = Index {}
+        let blob_hash: str = hex_hash("dup-blob")
+        add_pack(mut index, blob_hash)
+        let _ = index.add_action_result(hex_hash("dup-action"), b"x", [blob_hash], 1)
+        let src_path: str = "${directory.path()}/src.sqlite"
+        let dst_path: str = "${directory.path()}/dst.sqlite"
+        let base_db: Vec<u8> = std.compress.zstd.decompress(index.encode(src_path)?.view_of(), 1024 * 1024)?
+        std.sys.Fs.write_atomic(src_path, base_db.view_of())?
+        let short_blob: Vec<u8> = mutate_sqlite(src_path, "UPDATE cas SET blob_hash = X'0102'")?
+        std.sys.Fs.write_atomic(src_path, base_db.view_of())?
+        let text_hash: Vec<u8> = mutate_sqlite(src_path, "UPDATE ac SET action_hash = 'not-a-blob'")?
+        std.sys.Fs.write_atomic(src_path, base_db.view_of())?
+        let duplicate_blob: Vec<u8> = mutate_sqlite(src_path, "INSERT INTO cas SELECT 2, blob_hash, chunk_id, 10, 0, package_dir, observed FROM cas WHERE blob_id = 1")?
+
+        // Act and assert: decoding rejects short blobs, text hashes, and duplicate hashes.
+        assert (try Index.decode(short_blob.view_of(), dst_path)) is .Err(.Database { .. })
+        assert (try Index.decode(text_hash.view_of(), dst_path)) is .Err(.Database { .. })
+        assert (try Index.decode(duplicate_blob.view_of(), dst_path)) is .Err(.Database { .. })
     }
 }

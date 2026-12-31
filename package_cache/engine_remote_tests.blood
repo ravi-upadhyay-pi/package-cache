@@ -546,7 +546,7 @@ test "Engine.getActionResult_twoPacks_validatesOnlyNeededPack" {
             defer Engine.release(move second_run)
             let other: Digest = upload_blob(second_run, b"other")?
             let other_action: Digest = digest_of(b"other action")
-            second_run.put_action_result(other_action, file_result("${TARGET_DIR}/c/__other__/out", other))
+            second_run.put_action_result(other_action, file_result(weld_output_path("c", "other", "out"), other))
             let _ = second_run.flush()?
             fake_gha.FakeGha.delete_entry(pack_keys()[1])
 
@@ -752,7 +752,7 @@ test "Engine.flush_directUploadCollidingWithDeletedPack_uploadsStagedCopyAndRest
             let other_run: Engine = Engine.open_remote("${directory.path()}/other", store_at(base_url), true)?
             defer Engine.release(move other_run)
             let other: Digest = upload_blob(other_run, b"unrelated")?
-            other_run.put_action_result(digest_of(b"unrelated action"), file_result("${TARGET_DIR}/c/__other__/out", other))
+            other_run.put_action_result(digest_of(b"unrelated action"), file_result(weld_output_path("c", "other", "out"), other))
             let _ = other_run.flush()?
             let keys: Vec<str> = pack_keys()
             fake_gha.FakeGha.delete_entry(keys[0])
@@ -765,12 +765,12 @@ test "Engine.flush_directUploadCollidingWithDeletedPack_uploadsStagedCopyAndRest
             let new_action: Digest = digest_of(b"rebuilt action")
             let missing_log_action: Digest = digest_of(b"missing stdout action")
             let dead_other_action: Digest = digest_of(b"dead other action")
-            writer.put_action_result(new_action, file_result("${TARGET_DIR}/a/__file__/out", file))
+            writer.put_action_result(new_action, file_result(weld_output_path("a", "file", "out"), file))
             writer.put_action_result(missing_log_action, build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
-                output_files: [build.bazel.remote.execution.v2.OutputFile { path: "${TARGET_DIR}/a/__file__/out", digest: .Some(to_proto(file)) }],
+                output_files: [build.bazel.remote.execution.v2.OutputFile { path: weld_output_path("a", "file", "out"), digest: .Some(to_proto(file)) }],
                 stdout_digest: .Some(to_proto(digest_of(b"never uploaded stdout"))),
             }))
-            writer.put_action_result(dead_other_action, file_result("${TARGET_DIR}/c/__other__/out", other))
+            writer.put_action_result(dead_other_action, file_result(weld_output_path("c", "other", "out"), other))
             let saved: RunSummary = writer.flush()?
             let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
             defer Engine.release(move reader)
@@ -813,7 +813,7 @@ test "Engine.getActionResult_overwrittenDuringValidation_returnsNoneWithoutEvict
                     }
                     defer std.sync.Shared.with(release, { sem => sem.release(1) })
                     assert std.sync.Shared.with(entered, { sem => sem.acquire_timeout(1, std.time.millis(5_000)) })
-                    second.put_action_result(built.file_action, file_result("${TARGET_DIR}/a/__file__/replaced", digest_of(b"replaced")))
+                    second.put_action_result(built.file_action, file_result(weld_output_path("a", "file", "replaced"), digest_of(b"replaced")))
                     std.sync.Shared.with(release, { sem => sem.release(1) })
                     std.tasks.Task.join_ok(move lookup)
                 }

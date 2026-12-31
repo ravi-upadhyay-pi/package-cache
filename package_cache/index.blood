@@ -10,7 +10,7 @@ priv const MAX_DATABASE_BYTES: u64 = 1024 * 1024 * 1024
 priv const SCHEMA: str = """
 PRAGMA journal_mode = DELETE;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-CREATE TABLE ac (action_id INTEGER PRIMARY KEY, action_hash TEXT NOT NULL UNIQUE, data BLOB NOT NULL, last_used_unix INTEGER NOT NULL);
+CREATE TABLE ac (action_id INTEGER PRIMARY KEY, action_hash BLOB NOT NULL, data BLOB NOT NULL, last_used_unix INTEGER NOT NULL);
 CREATE TABLE packs (pack_id TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, no_gain_live_bytes INTEGER, no_gain_merge_live INTEGER);
 CREATE TABLE chunks (
     chunk_id INTEGER PRIMARY KEY,
@@ -21,7 +21,7 @@ CREATE TABLE chunks (
 );
 CREATE TABLE cas (
     blob_id INTEGER PRIMARY KEY,
-    blob_hash TEXT NOT NULL UNIQUE,
+    blob_hash BLOB NOT NULL,
     chunk_id INTEGER NOT NULL,
     offset_in_chunk INTEGER NOT NULL,
     length INTEGER NOT NULL,
@@ -121,7 +121,7 @@ pub enum IndexError {
 pub fn Index.decode(bytes: [u8], database_path: str) -> Index needs { std.sys.Fs } fails { IndexError } {
     let database_bytes: Vec<u8> = std.compress.zstd.decompress(bytes, MAX_DATABASE_BYTES) catch { error => fail IndexError.Database { detail: "zstd: ${std.text.show(error)}" } }
     defer std.sys.Fs.remove(database_path) ?? ()
-    std.sys.Fs.write(database_path, database_bytes) catch { error => fail IndexError.Disk { error } }
+    std.sys.Fs.write_atomic(database_path, database_bytes.view_of()) catch { error => fail IndexError.Disk { error } }
     let database: bsqlite.Database = bsqlite.Database.open(database_path) catch { error => fail database_error(error) }
     defer bsqlite.Database.close(move database)
     read_index(mut database)?
@@ -136,10 +136,10 @@ pub fn Index.encode(index: Index, database_path: str) -> Vec<u8> needs { std.sys
     std.compress.zstd.compress(database_bytes.view_of())
 }
 
-/// Returns where a blob is, if the index has it with the same size.
-pub fn Index.locate(index: Index, digest: Digest) -> Option<BlobEntry> {
-    let entry: BlobEntry = index.blobs.lookup(digest.hash) ?? return .None
-    if entry.length == digest.size { .Some(entry) } else { .None }
+/// Returns the chunk holding `digest` without cloning its [[BlobEntry]].
+pub fn Index.locate_chunk(index: Index, digest: Digest) -> Option<ChunkId> {
+    let entry: view BlobEntry = index.blobs.get_view(digest.hash) ?? return .None
+    if entry.length == digest.size { .Some(entry.chunk_id) } else { .None }
 }
 
 /// Returns sorted, deduplicated hashes of non-empty `blobs`, or `None` if the index lacks any with matching size.
@@ -149,7 +149,7 @@ pub fn Index.resolve_action_blobs(index: Index, blobs: [Digest]) -> Option<Vec<s
         if blob.is_empty() {
             continue
         }
-        let _ = index.locate(blob) ?? return .None
+        let _ = index.locate_chunk(blob) ?? return .None
         hashes.push(blob.hash.clone())
     }
     .Some(normalize_hashes(move hashes))
@@ -205,10 +205,10 @@ pub fn Index.replace_packs(mut index: Index, old: Set<gha_store.PackId>, new: [U
 
 /// Marks an indexed blob as having been read. Does nothing if the index does not have it.
 pub fn Index.record_read(mut index: Index, blob_hash: str) {
-    let entry: BlobEntry = index.blobs.lookup(blob_hash) ?? return
-    if entry.observed {
+    if index.blobs.get_view(blob_hash) is .Some(entry) && entry.observed {
         return
     }
+    let .Some(entry) = index.blobs.remove(blob_hash) else { return }
     entry.observed = true
     index.blobs.insert(blob_hash.clone(), move entry)
 }
@@ -520,7 +520,10 @@ priv fn read_blobs(mut database: bsqlite.Database, mut index: Index) -> Map<i64,
     let prev_end: u64 = 0
     for row in 0..rows.len() {
         let blob_id: i64 = integer_at(rows, row, 0)?
-        let blob_hash: str = text_at(rows, row, 1)?
+        let blob_hash: str = hash_at(rows, row, 1)?
+        if index.blobs.contains(blob_hash) {
+            fail IndexError.Database { detail: "duplicate blob hash in index" }
+        }
         let observed_int: i64 = integer_at(rows, row, 6)?
         if observed_int != 0 && observed_int != 1 {
             fail unexpected_value()
@@ -554,7 +557,10 @@ priv fn read_action_results(mut database: bsqlite.Database, mut index: Index, bl
     let action_ids: Map<i64, str> = Map.new()
     for row in 0..rows.len() {
         let action_id: i64 = integer_at(rows, row, 0)?
-        let action_hash: str = text_at(rows, row, 1)?
+        let action_hash: str = hash_at(rows, row, 1)?
+        if index.action_results.contains(action_hash) {
+            fail IndexError.Database { detail: "duplicate action hash in index" }
+        }
         let .Some(.Blob(data)) = rows.cell(row, 2) else { fail unexpected_value() }
         action_ids.insert(action_id, action_hash.clone())
         index.action_results.insert(action_hash, ActionEntry { data: data.clone(), blob_hashes: [], last_used_unix: integer_at(rows, row, 3)? })
@@ -604,7 +610,7 @@ priv fn write_index(index: Index, database_path: str) needs { std.sys.Fs } fails
         let observed: i64 = if entry.observed { 1 } else { 0 }
         blob_ids.insert(blob_hash.clone(), blob_id)
         insert(mut database, "INSERT INTO cas VALUES (?, ?, ?, ?, ?, ?, ?)", [
-            .Int(blob_id), .text(blob_hash), .Int(entry.chunk_id.value), .Int(entry.offset_in_chunk.to_i64()), .Int(entry.length.to_i64()), .text(entry.package_dir), .Int(observed),
+            .Int(blob_id), .Blob(encode_hash(blob_hash)?), .Int(entry.chunk_id.value), .Int(entry.offset_in_chunk.to_i64()), .Int(entry.length.to_i64()), .text(entry.package_dir), .Int(observed),
         ])?
     }
     let action_hashes: Vec<str> = index.action_results.keys()
@@ -613,7 +619,7 @@ priv fn write_index(index: Index, database_path: str) needs { std.sys.Fs } fails
         let action_hash: str = action_hashes[position].clone()
         let entry: ActionEntry = index.action_results.lookup(action_hash) ?? continue
         let action_id: i64 = (position + 1).to_i64()
-        insert(mut database, "INSERT INTO ac VALUES (?, ?, ?, ?)", [.Int(action_id), .text(action_hash), .Blob(entry.data), .Int(entry.last_used_unix)])?
+        insert(mut database, "INSERT INTO ac VALUES (?, ?, ?, ?)", [.Int(action_id), .Blob(encode_hash(action_hash)?), .Blob(entry.data), .Int(entry.last_used_unix)])?
         for blob_hash in normalize_hashes(entry.blob_hashes) {
             let blob_id: i64 = blob_ids.lookup(blob_hash) ?? fail IndexError.Database { detail: "an action result needs an unknown blob" }
             insert(mut database, "INSERT INTO action_blobs VALUES (?, ?)", [.Int(action_id), .Int(blob_id)])?
@@ -632,6 +638,21 @@ priv fn execute(mut database: bsqlite.Database, sql: str) needs { std.sys.Fs } f
 
 priv fn insert(mut database: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { IndexError } {
     let _ = database.exec_params(sql, values) catch { error => fail database_error(error) }
+}
+
+priv fn encode_hash(hash: str) -> Vec<u8> fails { IndexError } {
+    if hash.len() != 64 || !std.enc.is_lower_hex(hash) {
+        fail IndexError.Database { detail: "a hash is not 64 lowercase hex characters" }
+    }
+    std.enc.hex_decode_vec(hash) catch { _ => fail unexpected_value() }
+}
+
+priv fn hash_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { IndexError } {
+    let .Some(.Blob(bytes)) = rows.cell(row, column) else { fail unexpected_value() }
+    if bytes.len() != 32 {
+        fail unexpected_value()
+    }
+    std.enc.hex_str(bytes.view_of())
 }
 
 priv fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { IndexError } {

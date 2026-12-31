@@ -7,14 +7,24 @@ priv const MAX_SMALL_PACKS: u64 = 8
 priv const MAX_COMPACTION_PACKS: u64 = 16
 /// Compressed bytes transferred (surviving chunks) and estimated live compressed bytes allowed per compaction pass.
 priv const MAX_COMPACTION_INPUT_BYTES: u64 = PACK_SIZE_THRESHOLD
+/// Maximum combined compressed size of contiguous or gap-bridged chunks fetched in one `Range` request.
+priv const MAX_COALESCED_RANGE_BYTES: u64 = 8 * 1024 * 1024
+/// Hard cap on uncompressed small-blob bytes buffered in RAM during compaction before spilling to disk.
+priv const MAX_COMPACTION_MEMORY_BYTES: u64 = 128 * 1024 * 1024
+priv const FETCH_WORKERS: u64 = 8
+priv const COMPRESS_WORKERS: u64 = 4
+priv const COMPRESS_WAVE_CHUNKS: u64 = 16
+priv const PACK_UPLOAD_WORKERS: u64 = 4
 
 /// The cache of one run, shared by all connections. Must be given back with [[Engine.release]].
 pub struct Engine {
     priv work_dir: str
     /// Keeps temporary file names apart when two servers use the same directory.
     priv run_id: str
+    priv max_range_gap_bytes: u64
     priv state: std.sync.Shared<std.sync.Mutex<EngineState>>
-    priv chunk_fetches: std.sync.SingleFlight<ChunkId, (), ReadError>
+    /// Leaf lock (always acquired after `state`, never before) holding waiters for in-flight chunk fetches.
+    priv fetch_waiters: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Shared<std.sync.WaitFlag>>>>
     /// `None` if the cache lives only as long as the server.
     priv remote: Option<Remote>
 }
@@ -40,6 +50,13 @@ priv struct EngineState {
     /// State of each blob downloaded in this run by its hash.
     priv fetched_blobs: Map<str, FetchedBlobState> = Map.new()
     priv uploads_started: u64 = 0
+    priv next_fetch_claim: u64 = 0
+    /// In-flight remote chunk fetches mapped to their unique claim id.
+    priv in_flight_chunks: Map<ChunkId, u64> = Map.new()
+    /// Waiter counts per claim id, retained only while waiters are blocked on that claim.
+    priv fetch_waiters_by_claim: Map<u64, u64> = Map.new()
+    /// Errors from completed claims retained only until their last waiter reads them.
+    priv failed_fetch_claims: Map<u64, ReadError> = Map.new()
     /// Cumulative nanoseconds spent waiting for on-demand pack validation across calls.
     priv validation_ns: u64 = 0
     priv summary: RunSummary = RunSummary {}
@@ -71,11 +88,18 @@ priv struct LoadedIndex {
 }
 
 /// A blob being written. It becomes visible only through [[Engine.finish_upload]].
-pub struct BlobUpload {
+pub linear struct BlobUpload {
     priv digest: Digest
     priv path: str
+    priv file: std.os.Fd
     priv hasher: std.crypto.Sha256
     priv written: u64
+}
+
+/// Outcome of prefetching remote blobs before assembling a batch response.
+pub struct PrefetchOutcome {
+    pub errors: Map<Digest, ReadError> = Map.new()
+    pub fetched: Set<Digest> = Set.new()
 }
 
 /// Why a blob was not stored.
@@ -103,11 +127,17 @@ pub struct FlushError {
 /// Creates an empty cache under `work_dir` that ends with the server. Files from other runs are neither used nor deleted.
 pub fn Engine.open(work_dir: str) -> Engine needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let run_id: str = prepare_directories(work_dir)?
-    new_engine(work_dir, run_id, Index {}, .None, RunSummary {})
+    new_engine(work_dir, run_id, Index {}, .None, RunSummary {}, DEFAULT_MAX_RANGE_GAP_BYTES)
 }
 
 /// Like [[Engine.open]], but starts with what `store` holds and, if `writable`, saves the cache there at the end.
 pub fn Engine.open_remote(work_dir: str, move store: gha_store.GhaStore, writable: bool) -> Engine
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    Engine.open_remote_with_max_range_gap(work_dir, move store, writable, DEFAULT_MAX_RANGE_GAP_BYTES)?
+}
+
+/// Like [[Engine.open_remote]], configuring the maximum gap in bytes bridged when coalescing `Range` reads.
+pub fn Engine.open_remote_with_max_range_gap(work_dir: str, move store: gha_store.GhaStore, writable: bool, max_range_gap_bytes: u64) -> Engine
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     errdefer gha_store.GhaStore.release(move store)
     let started_ns: u64 = std.sys.Clock.now()
@@ -115,13 +145,17 @@ pub fn Engine.open_remote(work_dir: str, move store: gha_store.GhaStore, writabl
     let loaded: LoadedIndex = load_index(store, database_path(work_dir, run_id))?
     let index_loaded: bool = loaded.index.is_some()
     let summary: RunSummary = RunSummary { index_bytes_loaded: loaded.bytes_loaded, startup_ms: (std.sys.Clock.now() - started_ns) / 1_000_000 }
-    new_engine(work_dir, run_id, loaded.index ?? Index {}, .Some(Remote { store, writable, index_loaded }), summary)
+    new_engine(work_dir, run_id, loaded.index ?? Index {}, .Some(Remote { store, writable, index_loaded }), summary, max_range_gap_bytes)
 }
 
 pub fn Engine.release(move engine: Engine) {
-    let Engine { state, chunk_fetches, remote, .. } = move engine
+    let Engine { state, fetch_waiters, remote, .. } = move engine
     std.sync.Shared.release_mutex(move state)
-    std.sync.SingleFlight.release(move chunk_fetches)
+    std.sync.Shared.release_mutex_with(move fetch_waiters) { move waiters =>
+        Vec.drain_with(move waiters) { move flag =>
+            std.sync.Shared.release(move flag)
+        }
+    }
     if move remote is .Some(Remote { store, .. }) {
         gha_store.GhaStore.release(move store)
     }
@@ -134,16 +168,26 @@ pub fn Engine.is_writable(engine: Engine) -> bool {
 
 /// Returns the encoded `ActionResult` saved for `action`, if any, after verifying that the packs it needs still exist.
 pub fn Engine.get_action_result(engine: Engine, action: Digest) -> Option<Vec<u8>>
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
-    let snapshot: ActionSnapshot = std.sync.Shared.with_mutex(engine.state, { state => state.snapshot_action(action.hash) })
-    let found: Option<Vec<u8>> = match move snapshot {
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ReadError } {
+    let is_remote: bool = engine.remote.is_some()
+    let snapshot: ActionSnapshot = std.sync.Shared.with_mutex(engine.state, { mut state =>
+        let found: ActionSnapshot = state.snapshot_action(action.hash)
+        match found {
+            .Missing => state.summary.action_misses += 1,
+            .New { .. } => if !is_remote { state.summary.action_hits += 1 },
+            .Remote { .. } => (),
+        }
+        found
+    })
+    match move snapshot {
         .Missing => .None,
         .New { data } => {
-            if engine.remote is .Some(remote) {
-                if engine.validate_new_action(remote.store, action.hash, data.view_of())? { .Some(data) } else { .None }
-            } else {
-                .Some(data)
-            }
+            let .Some(remote) = engine.remote else { return .Some(data) }
+            let valid: bool = engine.validate_new_action(remote.store, action.hash, data.view_of())?
+            std.sync.Shared.with_mutex(engine.state, { mut state =>
+                if valid { state.summary.action_hits += 1 } else { state.summary.action_misses += 1 }
+            })
+            if valid { .Some(data) } else { .None }
         },
         .Remote { data, pack_ids } => {
             if engine.remote is .Some(remote) {
@@ -152,18 +196,16 @@ pub fn Engine.get_action_result(engine: Engine, action: Digest) -> Option<Vec<u8
             let now_unix: i64 = unix_now()
             std.sync.Shared.with_mutex(engine.state, { mut state =>
                 if state.new_action_results.contains(action.hash) || state.index.action_results.get_view(action.hash) is .None {
+                    state.summary.action_misses += 1
                     return .None
                 }
                 state.index.refresh_action(action.hash, now_unix)
                 state.usage_changed = true
+                state.summary.action_hits += 1
                 .Some(data)
             })
         },
     }
-    std.sync.Shared.with_mutex(engine.state, { mut state =>
-        if found is .Some(_) { state.summary.action_hits += 1 } else { state.summary.action_misses += 1 }
-    })
-    found
 }
 
 /// Saves the encoded `ActionResult` of `action`, replacing any earlier one.
@@ -175,47 +217,117 @@ pub fn Engine.put_action_result(engine: Engine, action: Digest, move action_resu
 
 /// Returns which of `digests` are missing after validating only the remote packs that could satisfy them.
 pub fn Engine.find_missing_blobs(engine: Engine, digests: [Digest]) -> Vec<Digest>
-    needs { http.Client, std.sys.Clock } fails { ReadError } {
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { ReadError } {
     if engine.remote is .Some(remote) {
-        let packs: Vec<gha_store.PackId> = std.sync.Shared.with_mutex(engine.state, { state => state.candidate_packs(digests) })
+        let packs: Vec<gha_store.PackId> = std.sync.Shared.with_mutex(engine.state, { mut state =>
+            state.summary.find_missing_rpcs += 1
+            state.candidate_packs(digests)
+        })
         engine.validate_packs(remote.store, packs.view_of())?
+        return std.sync.Shared.with_mutex(engine.state, { state => [digest.clone() for digest in digests if !state.has_blob_in_state(digest)] })
     }
-    std.sync.Shared.with_mutex(engine.state, { state => [digest.clone() for digest in digests if !state.has_blob_in_state(digest)] })
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.summary.find_missing_rpcs += 1
+        [digest.clone() for digest in digests if !state.has_blob_in_state(digest)]
+    })
+}
+
+/// Records one `BatchReadBlobs` RPC in the run summary.
+pub fn Engine.record_batch_read(engine: Engine, digest_count: u64) {
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.summary.batch_read_rpcs += 1
+        if digest_count == 1 {
+            state.summary.single_digest_batch_reads += 1
+        }
+    })
+}
+
+/// Prefetches remote chunks needed by `digests`, coalescing nearby chunks per pack up to
+/// [[MAX_COALESCED_RANGE_BYTES]] and coordinating in-flight chunks across concurrent calls.
+pub fn Engine.prefetch_blobs(engine: Engine, digests: [Digest]) -> PrefetchOutcome
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let outcome: PrefetchOutcome = PrefetchOutcome {}
+    let .Some(remote) = engine.remote else { return outcome }
+    let (chunk_ids, digests_by_chunk): (Vec<ChunkId>, Map<ChunkId, Vec<Digest>>) = std.sync.Shared.with_mutex(engine.state, { state =>
+        state.missing_chunks_for(digests)
+    })
+    if chunk_ids.is_empty() {
+        return outcome
+    }
+    let claims: ChunkClaims = engine.claim_chunks(chunk_ids.view_of())
+    if !claims.fetches.is_empty() {
+        let requested_digests: Set<Digest> = Set.new()
+        for digest in digests {
+            let _ = requested_digests.insert(digest.clone())
+        }
+        engine.execute_claimed_fetches(remote.store, claims.fetches, claims.claim_by_chunk, digests_by_chunk, requested_digests, mut outcome)
+    }
+    for target in claims.waited {
+        if engine.wait_for_claim(target) is .Err(error) {
+            record_chunk_error(digests_by_chunk, target.chunk_id, error, mut outcome)
+        }
+    }
+    outcome
 }
 
 /// Returns a local file holding a non-empty blob, or `None` if the cache does not have it. Downloads the blob, and
 /// others that are likely needed next, if necessary. The caller states how many bytes it will read, for the summary.
 pub fn Engine.locate_blob(engine: Engine, digest: Digest, read_size: u64) -> Option<str>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
-    let local: Option<(LocalHit, str)> = engine.local_hit(digest)
-    let was_local: bool = local.is_some()
-    let was_staged: bool = local is .Some((.Staged, _))
-    let path: Option<str> = if local is .Some((_, found)) { .Some(found) } else { engine.fetch_blob(digest, .Demand)? }
+    engine.locate_blob_counted(digest, read_size, false)?
+}
+
+/// Like [[Engine.locate_blob]], counting a hit as a network hit when `from_network` is true.
+pub fn Engine.locate_blob_counted(engine: Engine, digest: Digest, read_size: u64, from_network: bool) -> Option<str>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let has_remote: bool = engine.remote.is_some()
+    let probe: LocateProbe = std.sync.Shared.with_mutex(engine.state, { mut state =>
+        if state.staged_blobs.lookup(digest.hash) == .Some(digest.size) {
+            state.record_blob_hit(digest.hash, read_size, false, false)
+            return .Local(.Staged)
+        }
+        if state.fetched_size(digest.hash) == .Some(digest.size) {
+            state.record_blob_hit(digest.hash, read_size, true, from_network)
+            return .Local(.Fetched)
+        }
+        if !has_remote {
+            state.summary.blob_misses += 1
+            return .Missing
+        }
+        match state.index.locate_chunk(digest) {
+            .Some(chunk_id) => .Remote(chunk_id),
+            .None => {
+                state.summary.blob_misses += 1
+                .Missing
+            },
+        }
+    })
+    let chunk_id: ChunkId = match probe {
+        .Local(.Staged) => return .Some(engine.staging_path(digest.hash)),
+        .Local(.Fetched) => return .Some(engine.fetched_path(digest.hash)),
+        .Missing => return .None,
+        .Remote(found) => found,
+    }
+    let path: Option<str> = engine.fetch_chunk_for_blob(digest, chunk_id, .Demand)?
     std.sync.Shared.with_mutex(engine.state, { mut state =>
         if path is .None {
             state.summary.blob_misses += 1
             return
         }
-        if was_local { state.summary.disk_hits += 1 } else { state.summary.network_hits += 1 }
-        state.summary.bytes_served += read_size
-        if !was_staged && state.fetched_blobs.lookup(digest.hash) is .Some(entry) && entry.from_demand_chunk && !entry.requested {
-            state.fetched_blobs.insert(digest.hash.clone(), FetchedBlobState { size: entry.size, from_demand_chunk: true, requested: true })
-            state.summary.demand_requested_bytes += entry.size
-        }
-        state.index.record_read(digest.hash)
+        state.record_blob_hit(digest.hash, read_size, true, true)
     })
     path
 }
 
-/// Starts writing a blob to a new temporary file.
+/// Starts writing a blob to a new temporary file, keeping its descriptor open until finish or discard.
 pub fn Engine.begin_upload(engine: Engine, digest: Digest) -> BlobUpload needs { std.sys.Fs } fails { UploadError } {
     let upload_id: u64 = std.sync.Shared.with_mutex(engine.state, { mut state =>
         state.uploads_started += 1
         state.uploads_started
     })
     let path: str = "${engine.staging_path(digest.hash)}.${engine.run_id}.${upload_id}.upload"
-    append_to_file(path, []) catch { error => fail disk_error(error) }
-    BlobUpload { digest: digest.clone(), path, hasher: std.crypto.Sha256.new(), written: 0 }
+    let file: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.CreateNew) catch { error => fail disk_error(error) }
+    BlobUpload { digest: digest.clone(), path, file, hasher: std.crypto.Sha256.new(), written: 0 }
 }
 
 /// Bytes received so far.
@@ -227,30 +339,41 @@ pub fn BlobUpload.append(mut upload: BlobUpload, bytes: [u8]) needs { std.sys.Fs
     if bytes.len() > upload.digest.size - upload.written {
         fail UploadError.DigestMismatch
     }
-    append_to_file(upload.path, bytes) catch { error => fail disk_error(error) }
+    std.sys.Fs.write_all(upload.file, bytes) catch { error => fail disk_error(error) }
     upload.hasher.update(bytes)
     upload.written += bytes.len()
 }
 
-/// Deletes the partial file of an upload that will not be finished.
-pub fn BlobUpload.discard(upload: BlobUpload) needs { std.sys.Fs } {
-    std.sys.Fs.remove(upload.path) ?? ()
+/// Closes and deletes the partial file of an upload that will not be finished.
+pub fn BlobUpload.discard(move upload: BlobUpload) needs { std.sys.Fs } {
+    let BlobUpload { path, file, .. } = move upload
+    std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.remove(path) ?? ()
 }
 
 /// Checks the uploaded bytes against the digest and makes the blob readable, or discards them.
-pub fn Engine.finish_upload(engine: Engine, mut upload: BlobUpload) needs { std.sys.Fs } fails { UploadError } {
-    errdefer upload.discard()
-    if upload.written != upload.digest.size || std.enc.hex_32(upload.hasher.finish()) != upload.digest.hash {
+pub fn Engine.finish_upload(engine: Engine, move upload: BlobUpload) needs { std.sys.Fs } fails { UploadError } {
+    let BlobUpload { digest, path, file, hasher, written } = move upload
+    let closed: Result<(), std.sys.IoError> = try std.sys.Fs.close(move file)
+    if closed is .Err(error) {
+        std.sys.Fs.remove(path) ?? ()
+        fail disk_error(error)
+    }
+    if written != digest.size || std.enc.hex_32(hasher.finish()) != digest.hash {
+        std.sys.Fs.remove(path) ?? ()
         fail UploadError.DigestMismatch
     }
-    if upload.digest.is_empty() {
-        upload.discard()
+    if digest.is_empty() {
+        std.sys.Fs.remove(path) ?? ()
         return
     }
-    std.sys.Fs.rename(upload.path, engine.staging_path(upload.digest.hash)) catch { error => fail disk_error(error) }
+    std.sys.Fs.rename(path, engine.staging_path(digest.hash)) catch { error => {
+        std.sys.Fs.remove(path) ?? ()
+        fail disk_error(error)
+    } }
     std.sync.Shared.with_mutex(engine.state, { mut state =>
-        if state.staged_blobs.lookup(upload.digest.hash) is .None {
-            state.staged_blobs.insert(upload.digest.hash.clone(), upload.digest.size)
+        if state.staged_blobs.lookup(digest.hash) is .None {
+            state.staged_blobs.insert(digest.hash.clone(), digest.size)
             state.summary.blobs_stored += 1
         }
     })
@@ -258,7 +381,7 @@ pub fn Engine.finish_upload(engine: Engine, mut upload: BlobUpload) needs { std.
 
 /// Ends the run: saves what is new, if this cache may be saved, and returns what happened during the run. Callers must
 /// have stopped all other calls.
-pub fn Engine.flush(engine: Engine) -> RunSummary needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { FlushError } {
+pub fn Engine.flush(engine: Engine) -> RunSummary needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FlushError } {
     let started_ns: u64 = std.sys.Clock.now()
     let now_unix: i64 = unix_now()
     if engine.remote is .Some(remote) && remote.writable && remote.index_loaded {
@@ -284,9 +407,16 @@ priv fn prepare_directories(work_dir: str) -> str needs { std.sys.Fs, std.sys.Ra
     std.enc.hex_str(random_bytes.view_of())
 }
 
-priv fn new_engine(work_dir: str, move run_id: str, move index: Index, move remote: Option<Remote>, move summary: RunSummary) -> Engine {
+priv fn new_engine(work_dir: str, move run_id: str, move index: Index, move remote: Option<Remote>, move summary: RunSummary, max_range_gap_bytes: u64) -> Engine {
     let state: EngineState = EngineState { index, summary }
-    Engine { work_dir: work_dir.clone(), run_id, state: std.sync.Shared.new_mutex<EngineState>(move state), chunk_fetches: std.sync.SingleFlight.new(), remote }
+    Engine {
+        work_dir: work_dir.clone(),
+        run_id,
+        max_range_gap_bytes,
+        state: std.sync.Shared.new_mutex<EngineState>(move state),
+        fetch_waiters: std.sync.Shared.new_mutex(Vec.new_linear()),
+        remote,
+    }
 }
 
 /// Loads the saved index without validating its packs yet. Returns `None` if the store does not answer, and an empty
@@ -313,7 +443,7 @@ priv fn report_unavailable(error: gha_store.StoreError) -> Option<Index> needs {
 
 /// Checks `pack_ids` against `store` without holding `engine.state`, and forgets any pack reported missing.
 priv fn Engine.validate_packs(engine: Engine, store: gha_store.GhaStore, pack_ids: [gha_store.PackId])
-    needs { http.Client, std.sys.Clock } fails { ReadError } {
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { ReadError } {
     if pack_ids.is_empty() {
         return
     }
@@ -333,7 +463,7 @@ priv fn Engine.validate_packs(engine: Engine, store: gha_store.GhaStore, pack_id
 
 /// Verifies that a result saved in this run only refers to readable outputs and valid packs.
 priv fn Engine.validate_new_action(engine: Engine, store: gha_store.GhaStore, action_hash: str, data: [u8]) -> bool
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ReadError } {
     let outputs: Vec<OutputBlob> = engine.read_outputs(data) catch {
         OutputError.Unreadable { .. } | OutputError.Missing { .. } => return false,
         OutputError.Read { error } => fail error,
@@ -354,53 +484,354 @@ priv fn Engine.validate_new_action(engine: Engine, store: gha_store.GhaStore, ac
 /// Downloads the chunk that holds a blob, unless another task is already doing so, and returns the blob's local file.
 priv fn Engine.fetch_blob(engine: Engine, digest: Digest, reason: ReadReason) -> Option<str>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let found: Option<ChunkId> = std.sync.Shared.with_mutex(engine.state, { state => state.index.locate_chunk(digest) })
+    let .Some(chunk_id) = found else { return .None }
+    engine.fetch_chunk_for_blob(digest, chunk_id, reason)?
+}
+
+priv fn Engine.fetch_chunk_for_blob(engine: Engine, digest: Digest, chunk_id: ChunkId, reason: ReadReason) -> Option<str>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
     let .Some(remote) = engine.remote else { return .None }
-    let entry: Option<BlobEntry> = std.sync.Shared.with_mutex(engine.state, { state => state.index.locate(digest) })
-    let chunk_id: ChunkId = (entry ?? return .None).chunk_id
-    let outcome: Result<Result<(), ReadError>, std.tasks.Cancelled> =
-        try engine.chunk_fetches.run_cloned(chunk_id, || -> Result<(), ReadError> { try engine.fetch_chunk(remote.store, chunk_id, reason) })
-    let .Ok(result) = outcome else { fail ReadError.Unavailable { reason: "the download was cancelled" } }
-    result?
+    let claims: ChunkClaims = engine.claim_chunks([chunk_id])
+    for target in claims.waited {
+        engine.wait_for_claim(target)?
+    }
+    if !claims.fetches.is_empty() {
+        engine.fetch_single_claimed_chunk(remote.store, claims.fetches, claims.claim_by_chunk, reason)?
+    }
     engine.local_path(digest)
 }
 
-/// Downloads a chunk and stores all its blobs locally. If its pack is gone or damaged, forgets the pack instead.
-priv fn Engine.fetch_chunk(engine: Engine, store: gha_store.GhaStore, chunk_id: ChunkId, reason: ReadReason)
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
-    let wanted: Option<ChunkFetch> = std.sync.Shared.with_mutex(engine.state, { state => state.start_fetch(chunk_id) })
-    let .Some(ChunkFetch { chunk, blobs }) = wanted else { return }
-    let compressed: Option<Vec<u8>> = store.get_range(chunk.pack_id, chunk.offset, chunk.length) catch {
-        error => fail ReadError.Unavailable { reason: store_error_text(error) },
+priv fn Engine.fetch_single_claimed_chunk(
+    engine: Engine,
+    store: gha_store.GhaStore,
+    move fetches: Vec<ChunkFetch>,
+    claim_by_chunk: Map<ChunkId, u64>,
+    reason: ReadReason,
+) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError } {
+    let group: RangeGroup = RangeGroup { pack_id: fetches[0].chunk.pack_id.clone(), offset: fetches[0].chunk.offset, length: fetches[0].chunk.length, chunks: fetches }
+    let missing_packs: Set<gha_store.PackId> = Set.new()
+    let written_chunks: Vec<UnpackedChunk> = []
+    let failed_by_chunk: Map<ChunkId, ReadError> = Map.new()
+    let first_error: Option<ReadError> = .None
+    match fetch_one_group(store, group, .None) {
+        .Ok(chunks) => {
+            for chunk in move chunks {
+                let write_error: Option<ReadError> = write_chunk_blobs(engine, chunk.blobs.view_of())
+                if write_error is .Some(err) {
+                    failed_by_chunk.insert(chunk.chunk_id, err.clone())
+                    if first_error is .None {
+                        first_error = .Some(err)
+                    }
+                    continue
+                }
+                written_chunks.push(move chunk)
+            }
+        },
+        .MissingOrCorrupt(pack_id) => {
+            let _ = missing_packs.insert(pack_id)
+        },
+        .Failed(error) => {
+            for chunk_id in claim_by_chunk.keys_view() {
+                failed_by_chunk.insert(chunk_id, error.clone())
+            }
+            first_error = .Some(error)
+        },
     }
-    let unpacked: Option<Vec<FetchedBlob>> = (try unpack_chunk(compressed ?? [], chunk.uncompressed_len, blobs.view_of())).ok()
-    let .Some(verified) = unpacked else {
-        let missing: Set<gha_store.PackId> = Set.new()
-        let _ = missing.insert(chunk.pack_id)
-        std.sync.Shared.with_mutex(engine.state, { mut state => state.evict_packs(missing) })
-        return
+    let _ = engine.record_and_release_claims(claim_by_chunk, failed_by_chunk, missing_packs, mut written_chunks, reason == .Demand, Set.new())
+    if first_error is .Some(error) {
+        fail error
     }
-    for blob in verified {
-        std.sys.Fs.write_atomic(engine.fetched_path(blob.hash), blob.bytes) catch { error => fail ReadError.Disk { reason: io_error_text(error) } }
+}
+
+priv fn Engine.execute_claimed_fetches(
+    engine: Engine,
+    store: gha_store.GhaStore,
+    move fetches: Vec<ChunkFetch>,
+    claim_by_chunk: Map<ChunkId, u64>,
+    digests_by_chunk: Map<ChunkId, Vec<Digest>>,
+    requested_digests: Set<Digest>,
+    mut outcome: PrefetchOutcome,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let groups: Vec<RangeGroup> = coalesce_chunk_fetches(fetches.view_of(), engine.max_range_gap_bytes)
+    let results: Vec<GroupFetchResult> = fetch_range_groups(store, groups.view_of(), .None)
+    let missing_packs: Set<gha_store.PackId> = Set.new()
+    let unpacked_chunks: Vec<UnpackedChunk> = []
+    let failed_by_chunk: Map<ChunkId, ReadError> = Map.new()
+    let group_index: u64 = 0
+    for result in move results {
+        match move result {
+            .Ok(chunks) => unpacked_chunks.append_move(chunks),
+            .MissingOrCorrupt(pack_id) => {
+                let _ = missing_packs.insert(pack_id)
+            },
+            .Failed(error) => {
+                for fetch in groups[group_index].chunks {
+                    failed_by_chunk.insert(fetch.chunk_id, error.clone())
+                    record_chunk_error(digests_by_chunk, fetch.chunk_id, error, mut outcome)
+                }
+            },
+        }
+        group_index += 1
     }
+    let written_chunks: Vec<UnpackedChunk> = []
+    for chunk in move unpacked_chunks {
+        let write_error: Option<ReadError> = write_chunk_blobs(engine, chunk.blobs.view_of())
+        if write_error is .Some(err) {
+            failed_by_chunk.insert(chunk.chunk_id, err.clone())
+            record_chunk_error(digests_by_chunk, chunk.chunk_id, err, mut outcome)
+            continue
+        }
+        written_chunks.push(move chunk)
+    }
+    for digest in engine.record_and_release_claims(claim_by_chunk, failed_by_chunk, missing_packs, mut written_chunks, true, requested_digests) {
+        let _ = outcome.fetched.insert(digest.clone())
+    }
+}
+
+priv fn Engine.claim_chunks(engine: Engine, chunk_ids: [ChunkId]) -> ChunkClaims {
     std.sync.Shared.with_mutex(engine.state, { mut state =>
-        let is_demand: bool = reason == .Demand
-        let unpacked_new: bool = false
-        for blob in verified {
-            if !state.fetched_blobs.contains(blob.hash) {
-                unpacked_new = true
-                state.fetched_blobs.insert(blob.hash.clone(), FetchedBlobState { size: blob.bytes.len(), from_demand_chunk: is_demand })
+        let claims: ChunkClaims = ChunkClaims {}
+        for chunk_id in chunk_ids {
+            if state.in_flight_chunks.lookup(chunk_id) is .Some(claim_id) {
+                claims.waited.push(WaitTarget { chunk_id, claim_id })
+                continue
+            }
+            let .Some(fetch) = state.start_fetch(chunk_id) else { continue }
+            state.next_fetch_claim += 1
+            let claim_id: u64 = state.next_fetch_claim
+            state.in_flight_chunks.insert(chunk_id, claim_id)
+            claims.claim_by_chunk.insert(chunk_id, claim_id)
+            claims.fetches.push(move fetch)
+        }
+        claims
+    })
+}
+
+priv fn Engine.wait_for_claim(engine: Engine, target: WaitTarget) -> Result<(), ReadError> {
+    let registered: bool = false
+    loop {
+        let poll: WaitPoll = std.sync.Shared.with_mutex(engine.state, { mut state =>
+            if state.in_flight_chunks.lookup(target.chunk_id) != .Some(target.claim_id) {
+                let error: Option<ReadError> = state.failed_fetch_claims.lookup(target.claim_id)
+                if registered {
+                    state.release_fetch_waiter(target.claim_id)
+                }
+                return .Done(if error is .Some(err) { .Err(err) } else { .Ok(()) })
+            }
+            if !registered {
+                let count: u64 = state.fetch_waiters_by_claim.lookup(target.claim_id) ?? 0
+                state.fetch_waiters_by_claim.insert(target.claim_id, count + 1)
+            }
+            let flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new(std.sync.WaitFlag.new())
+            std.sync.Shared.with_mutex(engine.fetch_waiters, { mut waiters => waiters.push_linear(flag.share()) })
+            .Pending(flag)
+        })
+        let flag: std.sync.Shared<std.sync.WaitFlag> = match move poll {
+            .Done(outcome) => return outcome,
+            .Pending(wait_flag) => {
+                registered = true
+                wait_flag
+            },
+        }
+        let woke: bool = std.sync.Shared.with(flag, { inner => inner.wait_cancel(.None) })
+        std.sync.Shared.release(move flag)
+        if !woke {
+            std.sync.Shared.with_mutex(engine.state, { mut state => state.release_fetch_waiter(target.claim_id) })
+            return .Err(ReadError.Unavailable { reason: "the download was cancelled" })
+        }
+    }
+}
+
+priv fn Engine.record_and_release_claims(
+    engine: Engine,
+    claim_by_chunk: Map<ChunkId, u64>,
+    failed_by_chunk: Map<ChunkId, ReadError>,
+    missing_packs: Set<gha_store.PackId>,
+    mut written_chunks: Vec<UnpackedChunk>,
+    is_demand: bool,
+    requested_digests: Set<Digest>,
+) -> Vec<Digest> {
+    let fetched_digests: Vec<Digest> = []
+    let to_wake: Vec<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(engine.state, { mut state =>
+        if !missing_packs.is_empty() {
+            state.evict_packs(missing_packs)
+        }
+        for chunk in move std.mem.take(mut written_chunks) {
+            let unpacked_new: bool = false
+            for blob in move chunk.blobs {
+                let FetchedBlob { hash, bytes } = move blob
+                let size: u64 = bytes.len()
+                if !state.fetched_blobs.contains(hash) {
+                    unpacked_new = true
+                    let digest: Digest = Digest { hash: hash.clone(), size }
+                    state.fetched_blobs.insert(hash, FetchedBlobState { size, from_demand_chunk: is_demand })
+                    if requested_digests.contains(digest) {
+                        fetched_digests.push(move digest)
+                    }
+                }
+            }
+            if is_demand && unpacked_new {
+                state.summary.demand_unpacked_bytes += chunk.uncompressed_len
             }
         }
-        if is_demand && unpacked_new {
-            state.summary.demand_unpacked_bytes += chunk.uncompressed_len
+        for chunk_id in claim_by_chunk.keys_view() {
+            let .Some(claim_id) = claim_by_chunk.lookup(chunk_id) else { continue }
+            let _ = state.in_flight_chunks.remove(chunk_id)
+            if failed_by_chunk.get_view(chunk_id) is .Some(error) && state.fetch_waiters_by_claim.contains(claim_id) {
+                state.failed_fetch_claims.insert(claim_id, error.to_owned())
+            }
         }
+        std.sync.Shared.with_mutex(engine.fetch_waiters, { mut waiters => std.mem.replace(mut waiters, Vec.new_linear()) })
     })
+    wake_waiters(move to_wake)
+    fetched_digests
+}
+
+priv fn wake_waiters(move to_wake: Vec<std.sync.Shared<std.sync.WaitFlag>>) {
+    Vec.drain_with(move to_wake) { move flag =>
+        std.sync.Shared.with(flag, { inner => inner.notify_all() })
+        std.sync.Shared.release(move flag)
+    }
+}
+
+priv fn record_chunk_error(digests_by_chunk: Map<ChunkId, Vec<Digest>>, chunk_id: ChunkId, error: ReadError, mut outcome: PrefetchOutcome) {
+    for digest in digests_by_chunk.lookup(chunk_id) ?? [] {
+        outcome.errors.insert(digest.clone(), error.clone())
+    }
+}
+
+priv fn write_chunk_blobs(engine: Engine, blobs: [FetchedBlob]) -> Option<ReadError> needs { std.sys.Fs } {
+    for blob in blobs {
+        std.sys.Fs.write_atomic(engine.fetched_path(blob.hash), blob.bytes.view_of()) catch {
+            error => return .Some(ReadError.Disk { reason: io_error_text(error) }),
+        }
+    }
+    .None
 }
 
 /// A chunk to download, and the blobs in it.
 priv struct ChunkFetch {
+    priv chunk_id: ChunkId
     priv chunk: ChunkEntry
     priv blobs: Vec<BlobRange>
+}
+
+@derive(Copy, std.Eq)
+priv struct WaitTarget {
+    priv chunk_id: ChunkId
+    priv claim_id: u64
+}
+
+priv struct ChunkClaims {
+    priv fetches: Vec<ChunkFetch> = []
+    priv claim_by_chunk: Map<ChunkId, u64> = Map.new()
+    priv waited: Vec<WaitTarget> = []
+}
+
+priv enum WaitPoll {
+    Done(Result<(), ReadError>),
+    Pending(std.sync.Shared<std.sync.WaitFlag>),
+}
+
+/// Contiguous or gap-bridged chunks in a single pack fetched with one `Range` request.
+priv struct RangeGroup {
+    priv pack_id: gha_store.PackId
+    priv offset: u64
+    priv length: u64
+    priv chunks: Vec<ChunkFetch>
+}
+
+priv struct UnpackedChunk {
+    priv chunk_id: ChunkId
+    priv uncompressed_len: u64
+    priv blobs: Vec<FetchedBlob>
+}
+
+priv enum GroupFetchResult {
+    Ok(Vec<UnpackedChunk>),
+    MissingOrCorrupt(gha_store.PackId),
+    Failed(ReadError),
+}
+
+@derive(Copy, std.Eq)
+priv enum LocateProbe {
+    Local(LocalHit),
+    Remote(ChunkId),
+    Missing,
+}
+
+/// Groups chunks of the same pack separated by at most `max_range_gap_bytes`, up to [[MAX_COALESCED_RANGE_BYTES]],
+/// so one `Range` call serves them without decompressing skipped gap chunks.
+priv fn coalesce_chunk_fetches(fetches: [ChunkFetch], max_range_gap_bytes: u64) -> Vec<RangeGroup> {
+    let sorted: Vec<ChunkFetch> = fetches.to_vec()
+    sorted.sort_by({ a, b => a.chunk.pack_id.value.cmp(b.chunk.pack_id.value).then(a.chunk.offset.cmp(b.chunk.offset)) })
+    let groups: Vec<RangeGroup> = []
+    for fetch in move sorted {
+        if !groups.is_empty() {
+            let last_index: u64 = groups.len() - 1
+            if merged_range_length(groups[last_index], fetch.chunk, max_range_gap_bytes) is .Some(next_length) {
+                groups[last_index].length = next_length
+                groups[last_index].chunks.push(move fetch)
+                continue
+            }
+        }
+        let pack_id: gha_store.PackId = fetch.chunk.pack_id.clone()
+        let offset: u64 = fetch.chunk.offset
+        let length: u64 = fetch.chunk.length
+        groups.push(RangeGroup { pack_id, offset, length, chunks: [move fetch] })
+    }
+    groups
+}
+
+priv fn merged_range_length(group: RangeGroup, chunk: ChunkEntry, max_range_gap_bytes: u64) -> Option<u64> {
+    if group.pack_id != chunk.pack_id {
+        return .None
+    }
+    let last_end: u64 = add_within(group.offset, group.length, std.u64.MAX)?
+    if chunk.offset < last_end || chunk.offset - last_end > max_range_gap_bytes {
+        return .None
+    }
+    let fetch_end: u64 = add_within(chunk.offset, chunk.length, std.u64.MAX)?
+    let next_length: u64 = fetch_end - group.offset
+    if next_length > MAX_COALESCED_RANGE_BYTES { .None } else { .Some(next_length) }
+}
+
+priv fn fetch_range_groups(store: gha_store.GhaStore, groups: [RangeGroup], needed: Option<Set<str>>) -> Vec<GroupFetchResult>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if groups.len() == 1 {
+        return [fetch_one_group(store, groups[0], needed)]
+    }
+    std.tasks.for_n_bounded<GroupFetchResult>(groups.len(), FETCH_WORKERS, { index =>
+        fetch_one_group(store, groups[index], needed)
+    })
+}
+
+priv fn fetch_one_group(store: gha_store.GhaStore, group: RangeGroup, needed: Option<Set<str>>) -> GroupFetchResult
+    needs { http.Client, std.sys.Clock } {
+    let bytes: Option<Vec<u8>> = store.get_range(group.pack_id, group.offset, group.length) catch {
+        error => return .Failed(ReadError.Unavailable { reason: store_error_text(error) }),
+    }
+    let .Some(payload) = bytes else { return .MissingOrCorrupt(group.pack_id.clone()) }
+    let unpacked: Vec<UnpackedChunk> = []
+    for fetch in group.chunks {
+        let start: u64 = fetch.chunk.offset - group.offset
+        let end: u64 = start + fetch.chunk.length
+        if end > payload.len() {
+            return .MissingOrCorrupt(group.pack_id.clone())
+        }
+        let .Ok(blobs) = (try {
+            if needed.is_some() {
+                unpack_needed_chunk(payload.view_of()[start..end], fetch.chunk.uncompressed_len, fetch.blobs.view_of(), needed)?
+            } else {
+                unpack_chunk(payload.view_of()[start..end], fetch.chunk.uncompressed_len, fetch.blobs.view_of())?
+            }
+        }) else {
+            return .MissingOrCorrupt(group.pack_id.clone())
+        }
+        unpacked.push(UnpackedChunk { chunk_id: fetch.chunk_id, uncompressed_len: fetch.chunk.uncompressed_len, blobs })
+    }
+    .Ok(unpacked)
 }
 
 /// Where a blob is in an uncompressed chunk.
@@ -420,6 +851,15 @@ priv struct FetchedBlob {
 /// Splits a chunk into its blobs and checks each against its hash.
 priv fn unpack_chunk(compressed: [u8], uncompressed_len: u64, blobs: [BlobRange]) -> Vec<FetchedBlob> fails { CorruptChunk }
     ensures { unpacked => unpacked.len() == blobs.len() } {
+    let unpacked: Vec<FetchedBlob> = unpack_needed_chunk(compressed, uncompressed_len, blobs, .None)?
+    if unpacked.len() != blobs.len() {
+        fail CorruptChunk {}
+    }
+    unpacked
+}
+
+/// Verifies every blob in `blobs` against its hash and retains only those in `needed` (or all when `None`).
+priv fn unpack_needed_chunk(compressed: [u8], uncompressed_len: u64, blobs: [BlobRange], needed: Option<Set<str>>) -> Vec<FetchedBlob> fails { CorruptChunk } {
     let bytes: Vec<u8> = decompress_chunk(compressed, uncompressed_len)?
     let unpacked: Vec<FetchedBlob> = []
     for blob in blobs {
@@ -429,6 +869,9 @@ priv fn unpack_chunk(compressed: [u8], uncompressed_len: u64, blobs: [BlobRange]
         let content: Vec<u8> = bytes.slice(blob.offset, blob.offset + blob.length)
         if std.enc.hex_32(std.crypto.sha256(content.view_of())) != blob.hash {
             fail CorruptChunk {}
+        }
+        if needed is .Some(wanted) && !wanted.contains(blob.hash) {
+            continue
         }
         unpacked.push(FetchedBlob { hash: blob.hash.clone(), bytes: content })
     }
@@ -451,7 +894,7 @@ priv enum OutputError {
 
 /// Uploads new blobs in packs, runs exact GC and bounded dead-space compaction independently of the usage gate, and
 /// publishes an index only when needed.
-priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { FlushError } {
+priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { FlushError } {
     let actions: Vec<NewAction> = engine.read_new_actions()?
     if !actions.is_empty() {
         let packs_to_check: Vec<gha_store.PackId> = std.sync.Shared.with_mutex(engine.state, { state => state.save_candidate_packs(actions.view_of()) })
@@ -479,16 +922,24 @@ priv fn Engine.save(engine: Engine, store: gha_store.GhaStore, now_unix: i64) ne
             state.structural_changed = true
         }
     })
+    let compaction_started_ns: u64 = std.sys.Clock.now()
     engine.combine_packs(store) catch {
         error => std.sys.Stdio.eprintln("package-cache: packs were not compacted: ${error.reason}"),
     }
+    let compaction_ms: u64 = (std.sys.Clock.now() - compaction_started_ns) / 1_000_000
+    std.sync.Shared.with_mutex(engine.state, { mut state => state.summary.compaction_ms += compaction_ms })
+    let index_started_ns: u64 = std.sys.Clock.now()
     let snapshot: Option<(i64, Vec<u8>)> = engine.finish_index(now_unix) catch { error => fail FlushError { reason: "cannot write the index: ${std.text.show(error)}" } }
     let .Some((previous_day, index_bytes)) = snapshot else { return }
     store.save_index(index_bytes.view_of()) catch { error => {
         std.sync.Shared.with_mutex(engine.state, { mut state => state.index.saved_day = previous_day })
         fail FlushError { reason: "cannot save the index: ${store_error_text(error)}" }
     } }
-    std.sync.Shared.with_mutex(engine.state, { mut state => state.summary.index_bytes_saved = index_bytes.len() })
+    let index_save_ms: u64 = (std.sys.Clock.now() - index_started_ns) / 1_000_000
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.summary.index_bytes_saved = index_bytes.len()
+        state.summary.index_save_ms = index_save_ms
+    })
 }
 
 priv fn Engine.finish_index(engine: Engine, now_unix: i64) -> Option<(i64, Vec<u8>)> needs { std.sys.Fs } fails { IndexError } {
@@ -521,19 +972,21 @@ priv struct CompactionCandidate {
 /// Rewrites dirty or small packs into tighter ones using only in-memory index metadata (zero remote `Tree` reads).
 /// Records confirmed solo or multi-pack no-gain once so unchanged batches stop retrying, and leaves old packs intact on failure.
 priv fn Engine.combine_packs(engine: Engine, store: gha_store.GhaStore)
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { FlushError } {
     let seed: u64 = std.sys.Clock.now()
     let .Some(batch) = std.sync.Shared.with_mutex(engine.state, { state => select_compaction_batch(state.index.all_pack_spaces(), seed) }) else {
         return
     }
     let before: gha_store.StoreStats = store.stats()
     let outcome: Result<(), FlushError> = try {
-        let blobs: Vec<PlannedBlob> = std.sync.Shared.with_mutex(engine.state, { state => state.find_compaction_blobs(batch.pack_ids) })
-        if plan_compaction_packs(engine, blobs.view_of(), batch.pack_ids.len(), batch.old_size_bytes)? is .Some(drafts) {
-            let packs: Vec<UploadedPack> = []
-            for draft in drafts {
-                packs.push(engine.upload_pack(store, draft)?)
-            }
+        let (blobs, chunk_fetches): (Vec<PlannedBlob>, Vec<ChunkFetch>) = std.sync.Shared.with_mutex(engine.state, { state =>
+            let live: Vec<PlannedBlob> = state.find_compaction_blobs(batch.pack_ids)
+            let fetches: Vec<ChunkFetch> = state.compaction_chunk_fetches(live.view_of())
+            (live, fetches)
+        })
+        let in_memory_blobs: Map<str, Vec<u8>> = engine.fetch_chunks_in_memory(store, chunk_fetches.view_of(), blobs.view_of())?
+        if plan_compaction_packs_from(engine, blobs.view_of(), mut in_memory_blobs, batch.pack_ids.len(), batch.old_size_bytes)? is .Some(drafts) {
+            let packs: Vec<UploadedPack> = engine.upload_pack_batch(store, drafts.view_of())?
             std.sync.Shared.with_mutex(engine.state, { mut state =>
                 state.index.replace_packs(batch.pack_ids, packs.view_of())
                 state.summary.packs_combined = batch.pack_ids.len()
@@ -562,6 +1015,84 @@ priv fn Engine.combine_packs(engine: Engine, store: gha_store.GhaStore)
         state.summary.compaction_bytes_uploaded = after.bytes_uploaded - before.bytes_uploaded
     })
     outcome?
+}
+
+/// Downloads and verifies surviving compaction chunks in bounded waves, discarding unneeded blobs per group and
+/// spilling blobs `>= CHUNK_SIZE_THRESHOLD` or beyond [[MAX_COMPACTION_MEMORY_BYTES]] to local `blobs/` files.
+priv fn Engine.fetch_chunks_in_memory(engine: Engine, store: gha_store.GhaStore, fetches: [ChunkFetch], live: [PlannedBlob]) -> Map<str, Vec<u8>>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { FlushError } {
+    let needed: Set<str> = Set.new()
+    for blob in live {
+        let _ = needed.insert(blob.digest.hash.clone())
+    }
+    let groups: Vec<RangeGroup> = coalesce_chunk_fetches(fetches, engine.max_range_gap_bytes)
+    let missing_packs: Set<gha_store.PackId> = Set.new()
+    let failure: Option<FlushError> = .None
+    let in_memory: Map<str, Vec<u8>> = Map.new()
+    let buffered_bytes: u64 = 0
+    let start: u64 = 0
+    while start < groups.len() && failure is .None {
+        let end: u64 = std.num.min<u64>(start + FETCH_WORKERS, groups.len())
+        let results: Vec<GroupFetchResult> = fetch_range_groups(store, groups.view_of()[start..end], .Some(needed.clone()))
+        for result in move results {
+            match move result {
+                .Ok(chunks) => {
+                    if engine.store_compaction_chunks(move chunks, mut in_memory, mut buffered_bytes) is .Some(error) && failure is .None {
+                        failure = .Some(error)
+                    }
+                },
+                .MissingOrCorrupt(pack_id) => {
+                    let _ = missing_packs.insert(pack_id)
+                    if failure is .None {
+                        failure = .Some(FlushError { reason: "compaction source pack is missing or corrupt" })
+                    }
+                },
+                .Failed(error) => {
+                    if failure is .None {
+                        failure = .Some(FlushError { reason: read_error_text(error) })
+                    }
+                },
+            }
+        }
+        start = end
+    }
+    if !missing_packs.is_empty() {
+        std.sync.Shared.with_mutex(engine.state, { mut state => state.evict_packs(missing_packs) })
+    }
+    if failure is .Some(error) {
+        fail error
+    }
+    in_memory
+}
+
+priv fn Engine.store_compaction_chunks(
+    engine: Engine,
+    move chunks: Vec<UnpackedChunk>,
+    mut in_memory: Map<str, Vec<u8>>,
+    mut buffered_bytes: u64,
+) -> Option<FlushError> needs { std.sys.Fs } {
+    for chunk in move chunks {
+        for blob in move chunk.blobs {
+            let FetchedBlob { hash, bytes } = move blob
+            let size: u64 = bytes.len()
+            if size < CHUNK_SIZE_THRESHOLD {
+                if add_within(buffered_bytes, size, MAX_COMPACTION_MEMORY_BYTES) is .Some(next_buffered) {
+                    buffered_bytes = next_buffered
+                    in_memory.insert(hash, bytes)
+                    continue
+                }
+            }
+            std.sys.Fs.write_atomic(engine.fetched_path(hash), bytes.view_of()) catch {
+                error => return .Some(FlushError { reason: io_error_text(error) }),
+            }
+            std.sync.Shared.with_mutex(engine.state, { mut state =>
+                if !state.fetched_blobs.contains(hash) {
+                    state.fetched_blobs.insert(hash, FetchedBlobState { size, from_demand_chunk: false })
+                }
+            })
+        }
+    }
+    .None
 }
 
 /// Returns this run's action results in a fixed order, so that equal builds produce equal packs.
@@ -630,7 +1161,7 @@ priv fn Engine.find_new_blobs(engine: Engine, actions: [NewAction]) -> Vec<Plann
         let blobs: Vec<PlannedBlob> = []
         for hash in state.staged_blobs.keys_view() {
             let digest: Digest = Digest { hash: hash.clone(), size: state.staged_blobs.lookup(hash) ?? 0 }
-            if state.index.locate(digest) is .None && origins.lookup(hash) is .Some(origin) {
+            if state.index.locate_chunk(digest) is .None && origins.lookup(hash) is .Some(origin) {
                 blobs.push(PlannedBlob { digest, origin })
             }
         }
@@ -638,35 +1169,226 @@ priv fn Engine.find_new_blobs(engine: Engine, actions: [NewAction]) -> Vec<Plann
     })
 }
 
-/// Uploads blobs in as few packs as their size limit allows, holding one pack in memory at a time. The index does not
-/// change.
+priv struct PackJob {
+    priv order: u64
+    priv draft: PackDraft
+}
+
+priv struct OrderedPack {
+    priv order: u64
+    priv pack: UploadedPack
+}
+
+priv struct UploadPipelineState {
+    priv results: Vec<OrderedPack> = []
+    priv error: Option<FlushError> = .None
+}
+
+@derive(Copy)
+priv struct ProducerOutcome {
+    priv stopped: bool
+    priv compress_ns: u64
+    priv upload_started_ns: Option<u64>
+}
+
+/// Compresses chunks in bounded parallel waves and pipelines up to [[PACK_UPLOAD_WORKERS]] pack uploads concurrently.
+/// Pack boundaries and returned index order remain deterministic.
 priv fn Engine.upload_blobs(engine: Engine, store: gha_store.GhaStore, planned: [PlannedBlob]) -> Vec<UploadedPack>
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
-    let packs: Vec<UploadedPack> = []
-    let draft: PackDraft = PackDraft {}
-    for blobs in plan_chunks(planned) {
-        let compressed: Vec<u8> = engine.compress_chunk_blobs(blobs.view_of())?
-        if push_chunk(mut draft, compressed.view_of(), blobs.clone()) is .Some(full) {
-            packs.push(engine.upload_pack(store, full)?)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { FlushError } {
+    let chunks: Vec<Vec<Digest>> = plan_chunks(planned)
+    if chunks.is_empty() {
+        return []
+    }
+    let queue: std.sync.Channel<PackJob> = std.sync.Channel.new(PACK_UPLOAD_WORKERS)
+    defer std.sync.Channel.release(move queue)
+    let pipeline: std.sync.Shared<std.sync.Mutex<UploadPipelineState>> = std.sync.Shared.new_mutex(UploadPipelineState {})
+    defer std.sync.Shared.release_mutex(move pipeline)
+    let produced: ProducerOutcome = ProducerOutcome { stopped: false, compress_ns: 0, upload_started_ns: .None }
+    scope {
+        let sender: std.sync.Sink<PackJob> = queue.sink()
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..PACK_UPLOAD_WORKERS {
+            workers.push_linear(fork {
+                let shared_pipeline: std.sync.Shared<std.sync.Mutex<UploadPipelineState>> = pipeline.share()
+                defer std.sync.Shared.release_mutex(move shared_pipeline)
+                run_pack_uploader(engine, store, queue, shared_pipeline)
+            })
+        }
+        produced = produce_pack_jobs(engine, chunks.view_of(), queue, sender, pipeline)
+        std.sync.Sink.release(move sender)
+        for worker in move workers {
+            std.tasks.Task.join_ok(move worker)
         }
     }
-    if !draft.chunks.is_empty() {
-        packs.push(engine.upload_pack(store, draft)?)
+    let upload_ns: u64 = if produced.upload_started_ns is .Some(started_ns) { std.sys.Clock.now() - started_ns } else { 0 }
+    let (packs, first_error): (Vec<UploadedPack>, Option<FlushError>) = std.sync.Shared.with_mutex(pipeline, { mut state =>
+        let error: Option<FlushError> = if state.error is .Some(err) {
+            .Some(err.clone())
+        } else if produced.stopped {
+            .Some(FlushError { reason: "pack upload pipeline was cancelled" })
+        } else {
+            .None
+        }
+        state.results.sort_by({ a, b => a.order.cmp(b.order) })
+        ([item.pack.clone() for item in state.results], error)
+    })
+    std.sync.Shared.with_mutex(engine.state, { mut state =>
+        state.summary.compress_ms += produced.compress_ns / 1_000_000
+        state.summary.upload_ms += upload_ns / 1_000_000
+    })
+    if first_error is .Some(error) {
+        fail error
     }
     packs
 }
 
-/// Builds bounded compaction drafts before any upload. Returns `None` when rewriting would bring zero benefit or expand pack count.
-priv fn plan_compaction_packs(engine: Engine, planned: [PlannedBlob], input_pack_count: u64, old_size_bytes: u64) -> Option<Vec<PackDraft>>
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
-    let drafts: Vec<PackDraft> = []
+priv fn produce_pack_jobs(
+    engine: Engine,
+    chunks: [Vec<Digest>],
+    queue: std.sync.Channel<PackJob>,
+    sender: std.sync.Sink<PackJob>,
+    pipeline: std.sync.Shared<std.sync.Mutex<UploadPipelineState>>,
+) -> ProducerOutcome needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let draft: PackDraft = PackDraft {}
-    for blobs in plan_chunks(planned) {
-        let compressed: Vec<u8> = engine.compress_chunk_blobs(blobs.view_of())?
-        if push_chunk(mut draft, compressed.view_of(), blobs.clone()) is .Some(full) {
-            drafts.push(move full)
+    let next_order: u64 = 0
+    let empty_memory: Map<str, Vec<u8>> = Map.new()
+    let compress_ns: u64 = 0
+    let upload_started_ns: Option<u64> = .None
+    let stopped: bool = false
+    let start: u64 = 0
+    while start < chunks.len() {
+        if pipeline_has_error(pipeline) {
+            stopped = true
+            break
+        }
+        let end: u64 = std.num.min<u64>(start + COMPRESS_WAVE_CHUNKS, chunks.len())
+        let wave_started_ns: u64 = std.sys.Clock.now()
+        let compressed_wave: Result<Vec<Vec<u8>>, FlushError> = try compress_chunks_parallel(engine, chunks[start..end], empty_memory)
+        compress_ns += std.sys.Clock.now() - wave_started_ns
+        match move compressed_wave {
+            .Ok(compressed_list) => {
+                for offset in 0..compressed_list.len() {
+                    if push_chunk(mut draft, compressed_list[offset].view_of(), chunks[start + offset].clone()) is .Some(full) {
+                        if upload_started_ns is .None {
+                            upload_started_ns = .Some(std.sys.Clock.now())
+                        }
+                        if sender.send(PackJob { order: next_order, draft: full }) is .Err(_) {
+                            stopped = true
+                            break
+                        }
+                        next_order += 1
+                    }
+                }
+                if stopped {
+                    break
+                }
+            },
+            .Err(error) => {
+                record_pipeline_error(pipeline, error)
+                std.sync.Channel.close(queue)
+                stopped = true
+                break
+            },
+        }
+        start = end
+    }
+    if !stopped && !draft.chunks.is_empty() && !pipeline_has_error(pipeline) {
+        if upload_started_ns is .None {
+            upload_started_ns = .Some(std.sys.Clock.now())
+        }
+        if sender.send(PackJob { order: next_order, draft }) is .Err(_) {
+            stopped = true
         }
     }
+    ProducerOutcome { stopped, compress_ns, upload_started_ns }
+}
+
+priv fn pipeline_has_error(pipeline: std.sync.Shared<std.sync.Mutex<UploadPipelineState>>) -> bool {
+    std.sync.Shared.with_mutex(pipeline, { state => state.error.is_some() })
+}
+
+priv fn record_pipeline_error(pipeline: std.sync.Shared<std.sync.Mutex<UploadPipelineState>>, move error: FlushError) {
+    std.sync.Shared.with_mutex(pipeline, { mut state =>
+        if state.error is .None {
+            state.error = .Some(error)
+        }
+    })
+}
+
+priv fn run_pack_uploader(
+    engine: Engine,
+    store: gha_store.GhaStore,
+    queue: std.sync.Channel<PackJob>,
+    pipeline: std.sync.Shared<std.sync.Mutex<UploadPipelineState>>,
+) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let .Ok(job) = (try queue.recv()) else { break }
+        if pipeline_has_error(pipeline) {
+            std.sync.Channel.close(queue)
+            return
+        }
+        let outcome: Result<UploadedPack, FlushError> = try engine.upload_pack(store, job.draft)
+        let should_close: bool = std.sync.Shared.with_mutex(pipeline, { mut state =>
+            match move outcome {
+                .Ok(pack) => {
+                    state.results.push(OrderedPack { order: job.order, pack })
+                    false
+                },
+                .Err(error) => {
+                    if state.error is .None {
+                        state.error = .Some(error)
+                    }
+                    true
+                },
+            }
+        })
+        if should_close {
+            std.sync.Channel.close(queue)
+            return
+        }
+    }
+}
+
+priv fn Engine.upload_pack_batch(engine: Engine, store: gha_store.GhaStore, drafts: [PackDraft]) -> Vec<UploadedPack>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { FlushError } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let outcome: Result<Vec<UploadedPack>, FlushError> = std.tasks.all_n<UploadedPack, FlushError>(drafts.len(), PACK_UPLOAD_WORKERS, { index =>
+        try engine.upload_pack(store, drafts[index])
+    })
+    let elapsed_ns: u64 = std.sys.Clock.now() - started_ns
+    std.sync.Shared.with_mutex(engine.state, { mut state => state.summary.upload_ms += elapsed_ns / 1_000_000 })
+    outcome?
+}
+
+/// Builds bounded compaction drafts before any upload. Returns `None` when rewriting would bring zero benefit or expand pack count.
+priv fn plan_compaction_packs_from(
+    engine: Engine,
+    planned: [PlannedBlob],
+    mut in_memory_blobs: Map<str, Vec<u8>>,
+    input_pack_count: u64,
+    old_size_bytes: u64,
+) -> Option<Vec<PackDraft>> needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { FlushError } {
+    let chunks: Vec<Vec<Digest>> = plan_chunks(planned)
+    let drafts: Vec<PackDraft> = []
+    let draft: PackDraft = PackDraft {}
+    let compress_ns: u64 = 0
+    let start: u64 = 0
+    while start < chunks.len() {
+        let end: u64 = std.num.min<u64>(start + COMPRESS_WAVE_CHUNKS, chunks.len())
+        let wave_started_ns: u64 = std.sys.Clock.now()
+        let compressed_wave: Vec<Vec<u8>> = compress_chunks_parallel(engine, chunks.view_of()[start..end], in_memory_blobs)?
+        compress_ns += std.sys.Clock.now() - wave_started_ns
+        for offset in 0..compressed_wave.len() {
+            for digest in chunks[start + offset] {
+                let _ = in_memory_blobs.remove(digest.hash)
+            }
+            if push_chunk(mut draft, compressed_wave[offset].view_of(), chunks[start + offset].clone()) is .Some(full) {
+                drafts.push(move full)
+            }
+        }
+        start = end
+    }
+    std.sync.Shared.with_mutex(engine.state, { mut state => state.summary.compress_ms += compress_ns / 1_000_000 })
     if !draft.chunks.is_empty() {
         drafts.push(move draft)
     }
@@ -687,6 +1409,13 @@ priv fn plan_compaction_packs(engine: Engine, planned: [PlannedBlob], input_pack
     if drafts.len() < input_pack_count || shrinks_bytes { .Some(drafts) } else { .None }
 }
 
+priv fn compress_chunks_parallel(engine: Engine, chunks: [Vec<Digest>], in_memory_blobs: Map<str, Vec<u8>>) -> Vec<Vec<u8>>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { FlushError } {
+    std.tasks.all_n<Vec<u8>, FlushError>(chunks.len(), COMPRESS_WORKERS, { index =>
+        try engine.compress_chunk_blobs(chunks[index].view_of(), in_memory_blobs)
+    })?
+}
+
 /// Appends a compressed chunk to `draft`, returning the completed previous draft if a new one had to start.
 priv fn push_chunk(mut draft: PackDraft, compressed: [u8], move blobs: Vec<Digest>) -> Option<PackDraft> {
     let completed: Option<PackDraft> = if draft.has_room_for(compressed.len()) { .None } else { .Some(std.mem.replace(mut draft, PackDraft {})) }
@@ -694,17 +1423,21 @@ priv fn push_chunk(mut draft: PackDraft, compressed: [u8], move blobs: Vec<Diges
     completed
 }
 
-priv fn Engine.compress_chunk_blobs(engine: Engine, blobs: [Digest]) -> Vec<u8>
+priv fn Engine.compress_chunk_blobs(engine: Engine, blobs: [Digest], in_memory_blobs: Map<str, Vec<u8>>) -> Vec<u8>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { FlushError } {
     let bytes: Vec<u8> = []
     for blob in blobs {
-        bytes.append_move(engine.read_blob(blob)?)
+        if in_memory_blobs.get_view(blob.hash) is .Some(cached) {
+            bytes.append_copy(cached)
+        } else {
+            bytes.append_move(engine.read_blob(blob)?)
+        }
     }
     compress_chunk(bytes.view_of())
 }
 
 priv fn Engine.upload_pack(engine: Engine, store: gha_store.GhaStore, draft: PackDraft) -> UploadedPack
-    needs { http.Client, std.sys.Clock } fails { FlushError } {
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { FlushError } {
     let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(draft.bytes.view_of())) }
     let created: bool = store.put_pack(pack_id, draft.bytes.view_of()) catch { error => fail pack_error(error) }
     if !created {
@@ -754,7 +1487,7 @@ priv fn EngineState.snapshot_action(state: EngineState, action_hash: str) -> Act
 }
 
 priv fn EngineState.has_blob_in_state(state: EngineState, digest: Digest) -> bool {
-    state.is_present_locally(digest) || state.index.locate(digest).is_some()
+    state.is_present_locally(digest) || state.index.locate_chunk(digest).is_some()
 }
 
 priv fn EngineState.is_present_locally(state: EngineState, digest: Digest) -> bool {
@@ -785,8 +1518,67 @@ priv fn EngineState.output_candidate_packs(state: EngineState, outputs: [OutputB
     packs.items()
 }
 
+priv fn EngineState.record_blob_hit(mut state: EngineState, hash: str, read_size: u64, is_fetched: bool, from_network: bool) {
+    if from_network { state.summary.network_hits += 1 } else { state.summary.disk_hits += 1 }
+    state.summary.bytes_served += read_size
+    if is_fetched && state.fetched_blobs.lookup(hash) is .Some(entry) && entry.from_demand_chunk && !entry.requested {
+        state.fetched_blobs.insert(hash.clone(), FetchedBlobState { size: entry.size, from_demand_chunk: true, requested: true })
+        state.summary.demand_requested_bytes += entry.size
+    }
+    state.index.record_read(hash)
+}
+
+priv fn EngineState.missing_chunks_for(state: EngineState, digests: [Digest]) -> (Vec<ChunkId>, Map<ChunkId, Vec<Digest>>) {
+    let chunk_ids: Vec<ChunkId> = []
+    let digests_by_chunk: Map<ChunkId, Vec<Digest>> = Map.new()
+    for digest in digests {
+        if state.is_present_locally(digest) {
+            continue
+        }
+        let .Some(chunk_id) = state.index.locate_chunk(digest) else { continue }
+        if digests_by_chunk.lookup(chunk_id) is .Some(existing) {
+            if !existing.contains(digest) {
+                existing.push(digest.clone())
+                digests_by_chunk.insert(chunk_id, existing)
+            }
+            continue
+        }
+        chunk_ids.push(chunk_id)
+        digests_by_chunk.insert(chunk_id, [digest.clone()])
+    }
+    (chunk_ids, digests_by_chunk)
+}
+
+priv fn EngineState.release_fetch_waiter(mut state: EngineState, claim_id: u64) {
+    let count: u64 = state.fetch_waiters_by_claim.lookup(claim_id) ?? return
+    if count > 1 {
+        state.fetch_waiters_by_claim.insert(claim_id, count - 1)
+        return
+    }
+    let _ = state.fetch_waiters_by_claim.remove(claim_id)
+    let _ = state.failed_fetch_claims.remove(claim_id)
+}
+
+priv fn EngineState.compaction_chunk_fetches(state: EngineState, live: [PlannedBlob]) -> Vec<ChunkFetch> {
+    let seen: Set<ChunkId> = Set.new()
+    let fetches: Vec<ChunkFetch> = []
+    for blob in live {
+        if state.is_present_locally(blob.digest) {
+            continue
+        }
+        let .Some(chunk_id) = state.index.locate_chunk(blob.digest) else { continue }
+        if !seen.insert(chunk_id) {
+            continue
+        }
+        if state.start_fetch(chunk_id) is .Some(fetch) {
+            fetches.push(fetch)
+        }
+    }
+    fetches
+}
+
 priv fn EngineState.is_persistable(state: EngineState, digest: Digest) -> bool {
-    digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || state.index.locate(digest).is_some()
+    digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || state.index.locate_chunk(digest).is_some()
 }
 
 priv fn EngineState.should_publish(state: EngineState, now_unix: i64) -> bool {
@@ -819,7 +1611,7 @@ priv fn EngineState.evict_packs(mut state: EngineState, missing: Set<gha_store.P
 }
 
 priv fn EngineState.add_indexed_pack(state: EngineState, digest: Digest, mut packs: Set<gha_store.PackId>) {
-    if state.index.locate(digest) is .Some(entry) && state.index.chunks.get_view(entry.chunk_id) is .Some(chunk) {
+    if state.index.locate_chunk(digest) is .Some(chunk_id) && state.index.chunks.get_view(chunk_id) is .Some(chunk) {
         let _ = packs.insert(chunk.pack_id.clone())
     }
 }
@@ -836,7 +1628,7 @@ priv fn EngineState.start_fetch(state: EngineState, chunk_id: ChunkId) -> Option
             blobs.push(BlobRange { hash: hash.clone(), offset: entry.offset_in_chunk, length: entry.length })
         }
     }
-    .Some(ChunkFetch { chunk, blobs })
+    .Some(ChunkFetch { chunk_id, chunk, blobs })
 }
 
 /// Adds an action result to the index if every blob it refers to is there.
@@ -856,7 +1648,7 @@ priv fn EngineState.save_action_result(mut state: EngineState, action: NewAction
 
 /// Single-sorts eligible packs with fresh merge candidates first, then `transfer_bytes ASC` only in clean-backlog mode
 /// (`dirty_count == 0`) so high-transfer low-live packs cannot block feasible clean pairs; dirty-seeded fills retain
-/// `est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC`. Both modes enforce `transfer_bytes <= 32 MiB`.
+/// `est_live_bytes ASC, est_dead_bytes DESC, pack_id ASC`. Both modes enforce `transfer_bytes <= MAX_COMPACTION_INPUT_BYTES`.
 priv fn select_compaction_batch(spaces: Map<gha_store.PackId, PackSpace>, seed: u64) -> Option<CompactionBatch> {
     let eligible: Vec<CompactionCandidate> = []
     let dirty_count: u64 = 0
@@ -980,13 +1772,6 @@ priv fn EngineState.find_compaction_blobs(state: EngineState, pack_ids: Set<gha_
 
 priv fn add_within(a: u64, b: u64, limit: u64) -> Option<u64> {
     if a > limit || b > limit - a { .None } else { .Some(a + b) }
-}
-
-/// Appends to a file, creating it if necessary. Unlike `Fs.write`, this does not wait for the disk.
-priv fn append_to_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-    defer std.sys.Fs.close(move file) ?? ()
-    std.sys.Fs.write_all(file, bytes)?
 }
 
 priv fn database_path(work_dir: str, run_id: str) -> str {

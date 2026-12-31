@@ -11,7 +11,7 @@ priv fn action(number: u64) -> Digest {
 
 priv fn save_result(engine: Engine, number: u64) needs { std.sys.Fs } fails { UploadError } {
     let blob: Digest = upload_blob(engine, content(number).view_of())?
-    engine.put_action_result(action(number), file_result("${TARGET_DIR}/a/__t__/${number}", blob))
+    engine.put_action_result(action(number), file_result(weld_output_path("a", "t", "${number}"), blob))
 }
 
 priv fn save_packs(base_url: str, directory: str, start: u64, end: u64) -> RunSummary
@@ -27,7 +27,7 @@ priv fn save_packs(base_url: str, directory: str, start: u64, end: u64) -> RunSu
 }
 
 priv fn seed_pack(store: gha_store.GhaStore, mut index: Index, raw: [u8], package_dir: str, action_digest: Digest, now: i64) -> (gha_store.PackId, Digest, u64)
-    needs { http.Client, std.sys.Clock } fails { gha_store.StoreError } {
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { gha_store.StoreError } {
     let digest: Digest = digest_of(raw)
     let compressed: Vec<u8> = compress_chunk(raw)
     let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(compressed.view_of())) }
@@ -39,13 +39,13 @@ priv fn seed_pack(store: gha_store.GhaStore, mut index: Index, raw: [u8], packag
         size_bytes: compressed.len(),
         chunks: [PackedChunk { offset: 0, length: compressed.len(), uncompressed_len: raw.len(), blobs: [digest.clone()] }],
     }, dirs)
-    let _ = index.add_action_result(action_digest.hash, file_result("${TARGET_DIR}/${package_dir}/__t__/out", digest), [digest.hash.clone()], now)
+    let _ = index.add_action_result(action_digest.hash, file_result(weld_output_path(package_dir, "t", "out"), digest), [digest.hash.clone()], now)
     (pack_id, digest, compressed.len())
 }
 
 /// Stores two real compressed frames concatenated under the SHA-256 of their bytes.
 priv fn seed_two_frame_pack(store: gha_store.GhaStore, mut index: Index, live_raw: [u8], dead_raw: [u8], package_dir: str, now: i64) -> (gha_store.PackId, Digest, u64)
-    needs { http.Client, std.sys.Clock } fails { gha_store.StoreError } {
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { gha_store.StoreError } {
     let live_digest: Digest = digest_of(live_raw)
     let dead_digest: Digest = digest_of(dead_raw)
     let frame1: Vec<u8> = compress_chunk(live_raw)
@@ -65,13 +65,13 @@ priv fn seed_two_frame_pack(store: gha_store.GhaStore, mut index: Index, live_ra
             PackedChunk { offset: frame1.len(), length: frame2.len(), uncompressed_len: dead_raw.len(), blobs: [dead_digest.clone()] },
         ],
     }, dirs)
-    let _ = index.add_action_result(action(1).hash, file_result("${TARGET_DIR}/${package_dir}/__t__/live", live_digest), [live_digest.hash.clone()], now)
-    let _ = index.add_action_result(action(2).hash, file_result("${TARGET_DIR}/${package_dir}/__t__/dead", dead_digest), [dead_digest.hash.clone()], now - 8 * 86_400)
+    let _ = index.add_action_result(action(1).hash, file_result(weld_output_path(package_dir, "t", "live"), live_digest), [live_digest.hash.clone()], now)
+    let _ = index.add_action_result(action(2).hash, file_result(weld_output_path(package_dir, "t", "dead"), dead_digest), [dead_digest.hash.clone()], now - 8 * 86_400)
     (pack_id, live_digest, frame1.len())
 }
 
 priv fn has_results(engine: Engine, start: u64, end: u64) -> bool
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError, std.sys.IoError } {
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ReadError, std.sys.IoError } {
     for number in start..end {
         if engine.get_action_result(action(number))? is .None || read(engine, digest_of(content(number).view_of()))? != content(number) {
             return false
@@ -353,14 +353,15 @@ test "selectCompactionBatch_randomPacks_respectsBudgetsPriorityAndRotation" {
 }
 
 test "selectCompactionBatch_noGainMarker_skipsSoloAllowsMergeAndRetriesAfterMoreDeaths" {
-    // Arrange: a 24 MiB dirty pack marked no-gain at 20 MiB live, a 10 MiB dirty pack that cannot fit with it, and a 9-pack clean small backlog.
+    // Arrange: a 24-unit dirty pack marked no-gain at 20-unit live, a 10-unit dirty pack that cannot fit with it, and a 9-pack clean small backlog.
     let spaces: Map<gha_store.PackId, PackSpace> = Map.new()
     let bad: gha_store.PackId = gha_store.PackId { value: "bad" }
     let good: gha_store.PackId = gha_store.PackId { value: "good" }
     let small: gha_store.PackId = gha_store.PackId { value: "small" }
     let mib: u64 = 1024 * 1024
-    spaces.insert(bad.clone(), PackSpace { size_bytes: 24 * mib, transfer_bytes: 24 * mib, est_live_bytes: 20 * mib, est_dead_bytes: 4 * mib, no_gain_live_bytes: .Some(20 * mib) })
-    spaces.insert(good.clone(), PackSpace { size_bytes: 14 * mib, transfer_bytes: 10 * mib, est_live_bytes: 10 * mib, est_dead_bytes: 4 * mib })
+    let unit: u64 = MAX_COMPACTION_INPUT_BYTES / 32
+    spaces.insert(bad.clone(), PackSpace { size_bytes: 24 * unit, transfer_bytes: 24 * unit, est_live_bytes: 20 * unit, est_dead_bytes: 4 * unit, no_gain_live_bytes: .Some(20 * unit) })
+    spaces.insert(good.clone(), PackSpace { size_bytes: 14 * unit, transfer_bytes: 10 * unit, est_live_bytes: 10 * unit, est_dead_bytes: 4 * unit })
 
     // Act: select with bad marked solo, then with only bad, then with a 9-pack clean small backlog, then with all merge-marked vs one fresh, with floored 0 live, and with a high-transfer low-live suppressed pack ahead of 9 clean 7 MiB packs.
     let skipped_bad: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
@@ -373,7 +374,7 @@ test "selectCompactionBatch_noGainMarker_skipsSoloAllowsMergeAndRetriesAfterMore
     for i in 0..9 {
         spaces.insert(gha_store.PackId { value: "clean-${i}" }, PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 1, est_dead_bytes: 0, no_gain_merge_live: .Some(1) })
     }
-    spaces.insert(bad.clone(), PackSpace { size_bytes: 24 * mib, transfer_bytes: 24 * mib, est_live_bytes: 20 * mib, est_dead_bytes: 4 * mib, no_gain_live_bytes: .Some(20 * mib), no_gain_merge_live: .Some(20 * mib) })
+    spaces.insert(bad.clone(), PackSpace { size_bytes: 24 * unit, transfer_bytes: 24 * unit, est_live_bytes: 20 * unit, est_dead_bytes: 4 * unit, no_gain_live_bytes: .Some(20 * unit), no_gain_merge_live: .Some(20 * unit) })
     let stale_clean_skipped: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
     spaces.insert(gha_store.PackId { value: "fresh" }, PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 1, est_dead_bytes: 0 })
     let fresh_reopens_merge: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
@@ -381,13 +382,13 @@ test "selectCompactionBatch_noGainMarker_skipsSoloAllowsMergeAndRetriesAfterMore
     floored_zero.insert(bad.clone(), PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 0, est_dead_bytes: 1, no_gain_live_bytes: .Some(0) })
     let zero_suppressed: Option<CompactionBatch> = select_compaction_batch(floored_zero, 0)
     let high_transfer_low_live: Map<gha_store.PackId, PackSpace> = Map.new()
-    high_transfer_low_live.insert(bad.clone(), PackSpace { size_bytes: 31 * mib, transfer_bytes: 30 * mib, est_live_bytes: 7 * mib / 2, est_dead_bytes: 55 * mib / 2, no_gain_live_bytes: .Some(7 * mib / 2) })
+    high_transfer_low_live.insert(bad.clone(), PackSpace { size_bytes: 31 * unit, transfer_bytes: 30 * unit, est_live_bytes: 7 * unit / 2, est_dead_bytes: 55 * unit / 2, no_gain_live_bytes: .Some(7 * unit / 2) })
     for i in 0..9 {
         high_transfer_low_live.insert(gha_store.PackId { value: "seven-${i}" }, PackSpace { size_bytes: 7 * mib, transfer_bytes: 7 * mib, est_live_bytes: 7 * mib, est_dead_bytes: 0 })
     }
     let clean_progress_past_heavy: Option<CompactionBatch> = select_compaction_batch(high_transfer_low_live, 0)
     let solo_plus_small: Map<gha_store.PackId, PackSpace> = Map.new()
-    solo_plus_small.insert(bad.clone(), PackSpace { size_bytes: 24 * mib, transfer_bytes: 20 * mib, est_live_bytes: 16 * mib, est_dead_bytes: 8 * mib, no_gain_live_bytes: .Some(20 * mib) })
+    solo_plus_small.insert(bad.clone(), PackSpace { size_bytes: 24 * unit, transfer_bytes: 20 * unit, est_live_bytes: 16 * unit, est_dead_bytes: 8 * unit, no_gain_live_bytes: .Some(20 * unit) })
     solo_plus_small.insert(small.clone(), PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 1, est_dead_bytes: 0 })
     let retried_after_death: Option<CompactionBatch> = select_compaction_batch(solo_plus_small, 0)
 
@@ -396,20 +397,20 @@ test "selectCompactionBatch_noGainMarker_skipsSoloAllowsMergeAndRetriesAfterMore
     assert solo_suppressed is .None && stale_clean_skipped is .None && zero_suppressed is .None
     assert clean_backlog is .Some(c) && c.pack_ids.len() == 10 && c.pack_ids.contains(bad)
     assert fresh_reopens_merge is .Some(f) && f.pack_ids.contains(gha_store.PackId { value: "fresh" })
-    assert clean_progress_past_heavy is .Some(p) && p.pack_ids.len() == 4 && !p.pack_ids.contains(bad)
+    assert clean_progress_past_heavy is .Some(p) && p.pack_ids.len() == 9 && !p.pack_ids.contains(bad)
     assert retried_after_death is .Some(m) && m.pack_ids.contains(bad) && m.pack_ids.contains(small)
 }
 
 test "selectCompactionBatch_dirtySeeded_prefersLowerLiveOverLowerTransfer" {
-    // Arrange: a dirty seed plus two candidates where only one fits within 32 MiB; low_live has higher transfer but lower live bytes.
-    let mib: u64 = 1024 * 1024
+    // Arrange: a dirty seed plus two candidates where only one fits within MAX_COMPACTION_INPUT_BYTES; low_live has higher transfer but lower live bytes.
+    let unit: u64 = MAX_COMPACTION_INPUT_BYTES / 32
     let spaces: Map<gha_store.PackId, PackSpace> = Map.new()
     let seed_dirty: gha_store.PackId = gha_store.PackId { value: "seed" }
     let low_live: gha_store.PackId = gha_store.PackId { value: "low-live" }
     let low_transfer: gha_store.PackId = gha_store.PackId { value: "low-transfer" }
-    spaces.insert(seed_dirty.clone(), PackSpace { size_bytes: 10 * mib, transfer_bytes: 10 * mib, est_live_bytes: mib, est_dead_bytes: 9 * mib })
-    spaces.insert(low_live.clone(), PackSpace { size_bytes: 20 * mib, transfer_bytes: 20 * mib, est_live_bytes: 4 * mib, est_dead_bytes: 16 * mib })
-    spaces.insert(low_transfer.clone(), PackSpace { size_bytes: 15 * mib, transfer_bytes: 15 * mib, est_live_bytes: 12 * mib, est_dead_bytes: 3 * mib })
+    spaces.insert(seed_dirty.clone(), PackSpace { size_bytes: 10 * unit, transfer_bytes: 10 * unit, est_live_bytes: unit, est_dead_bytes: 9 * unit })
+    spaces.insert(low_live.clone(), PackSpace { size_bytes: 20 * unit, transfer_bytes: 20 * unit, est_live_bytes: 4 * unit, est_dead_bytes: 16 * unit })
+    spaces.insert(low_transfer.clone(), PackSpace { size_bytes: 15 * unit, transfer_bytes: 15 * unit, est_live_bytes: 12 * unit, est_dead_bytes: 3 * unit })
 
     // Act: select starting from seed_dirty.
     let selected: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
@@ -597,8 +598,8 @@ test "Engine.flush_holeyMixedChunk_rewritesTightlyAndPreservesObservedAndPackage
             defer Engine.release(move first)
             let dead: Digest = upload_blob(first, std.sys.Random.bytes(1024 * 1024)?.view_of())?
             let live: Digest = upload_blob(first, std.sys.Random.bytes(64 * 1024)?.view_of())?
-            first.put_action_result(action(1), file_result("${TARGET_DIR}/pkg/dead/__t__/d", dead))
-            first.put_action_result(action(2), file_result("${TARGET_DIR}/pkg/keep/__t__/k", live))
+            first.put_action_result(action(1), file_result(weld_output_path("pkg/dead", "t", "d"), dead))
+            first.put_action_result(action(2), file_result(weld_output_path("pkg/keep", "t", "k"), live))
             let _ = first.flush()?
             let aged: Index = saved_index(store, directory.path())?
             aged.refresh_action(action(1).hash, now - 8 * 86_400)
@@ -616,7 +617,7 @@ test "Engine.flush_holeyMixedChunk_rewritesTightlyAndPreservesObservedAndPackage
             let space: PackSpace = reloaded.all_pack_spaces().get(reloaded.packs.keys()[0])?
             let live_entry: BlobEntry = reloaded.blobs.get(live.hash)?
             assert summary.packs_combined == 1 && space.size_bytes < old_size && space.est_dead_bytes == 0
-            assert live_entry.observed && live_entry.package_dir == "pkg/keep"
+            assert live_entry.observed && live_entry.package_dir == "${REPO_HASH}/pkg/keep"
             assert reloaded.chunks.get(live_entry.chunk_id)?.uncompressed_len == live.size
         })
     }
@@ -637,7 +638,7 @@ test "Engine.flush_zeroTreeReadsDuringCompaction_ignoresExternalBrokenTree" {
                 let (_, digest, _): (gha_store.PackId, Digest, u64) = seed_pack(store, mut index, content(i).view_of(), "a", action(i), now)?
                 file_hashes.push(digest.hash)
             }
-            let tree_digest: Digest = Digest { hash: "missing-tree-hash", size: 9 * 1024 * 1024 }
+            let tree_digest: Digest = Digest { hash: std.enc.hex_32(std.crypto.sha256("missing-tree-hash")), size: 9 * 1024 * 1024 }
             let ext_pack: gha_store.PackId = gha_store.PackId { value: "deleted-external-tree-pack" }
             index.packs.insert(ext_pack.clone(), PackEntry { size_bytes: tree_digest.size })
             index.chunks.insert(ChunkId { value: 99 }, ChunkEntry {
@@ -661,13 +662,14 @@ test "Engine.flush_zeroTreeReadsDuringCompaction_ignoresExternalBrokenTree" {
 
 test "Engine.planCompactionPacks_zeroBenefit_skipsBeforeUpload" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
-        // Arrange: two incompressible 17 MiB blobs that still require two packs and gain zero bytes.
+        // Arrange: two incompressible blobs each over half of PACK_SIZE_THRESHOLD that still require two packs and gain zero bytes.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
         let engine: Engine = Engine.open(directory.path())?
         defer Engine.release(move engine)
-        let a: Digest = upload_blob(engine, std.sys.Random.bytes(17 * 1024 * 1024)?.view_of())?
-        let b: Digest = upload_blob(engine, std.sys.Random.bytes(17 * 1024 * 1024)?.view_of())?
+        let blob_size: u64 = PACK_SIZE_THRESHOLD / 2 + 1024 * 1024
+        let a: Digest = upload_blob(engine, std.sys.Random.bytes(blob_size)?.view_of())?
+        let b: Digest = upload_blob(engine, std.sys.Random.bytes(blob_size)?.view_of())?
         let two_planned: Vec<PlannedBlob> = [
             PlannedBlob { digest: a.clone(), origin: BlobOrigin { package_dir: "a", action_id: 1 } },
             PlannedBlob { digest: b, origin: BlobOrigin { package_dir: "b", action_id: 2 } },
@@ -675,9 +677,10 @@ test "Engine.planCompactionPacks_zeroBenefit_skipsBeforeUpload" {
         let one_planned: Vec<PlannedBlob> = [PlannedBlob { digest: a, origin: BlobOrigin { package_dir: "a", action_id: 1 } }]
 
         // Act: plan compaction when neither pack count nor byte size improves, and when 1 pack would split into 2.
-        let two_outcome: Option<Vec<PackDraft>> = plan_compaction_packs(engine, two_planned.view_of(), 2, 100)?
-        let split_outcome: Option<Vec<PackDraft>> = plan_compaction_packs(engine, two_planned.view_of(), 1, 100_000_000)?
-        let one_outcome: Option<Vec<PackDraft>> = plan_compaction_packs(engine, one_planned.view_of(), 1, 100)?
+        let empty_memory: Map<str, Vec<u8>> = Map.new()
+        let two_outcome: Option<Vec<PackDraft>> = plan_compaction_packs_from(engine, two_planned.view_of(), mut empty_memory, 2, 100)?
+        let split_outcome: Option<Vec<PackDraft>> = plan_compaction_packs_from(engine, two_planned.view_of(), mut empty_memory, 1, 200_000_000)?
+        let one_outcome: Option<Vec<PackDraft>> = plan_compaction_packs_from(engine, one_planned.view_of(), mut empty_memory, 1, 100)?
 
         // Assert: all three are skipped before upload without error.
         assert two_outcome is .None && split_outcome is .None && one_outcome is .None

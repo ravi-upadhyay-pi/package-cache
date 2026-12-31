@@ -31,12 +31,18 @@ test "Engine.finishUpload_matchingBytes_makesBlobReadable" {
         defer Engine.release(move engine)
         let digest: Digest = digest_of(b"hello world")
         let upload: BlobUpload = engine.begin_upload(digest)?
-        upload.append(b"hello ")?
-        upload.append(b"world")?
+        if (try upload.append(b"hello ")) is .Err(error) {
+            BlobUpload.discard(move upload)
+            fail error
+        }
+        if (try upload.append(b"world")) is .Err(error) {
+            BlobUpload.discard(move upload)
+            fail error
+        }
         assert !has_blob(engine, digest)
 
         // Act: finish it.
-        engine.finish_upload(mut upload)?
+        engine.finish_upload(move upload)?
 
         // Assert: the blob is now present with the same bytes.
         assert has_blob(engine, digest)
@@ -54,10 +60,13 @@ test "Engine.finishUpload_wrongBytes_leavesNothingBehind" {
         defer Engine.release(move engine)
         let digest: Digest = digest_of(b"good")
         let upload: BlobUpload = engine.begin_upload(digest)?
-        upload.append(b"evil")?
+        if (try upload.append(b"evil")) is .Err(error) {
+            BlobUpload.discard(move upload)
+            fail error
+        }
 
         // Act: try to finish it.
-        let outcome: Result<(), UploadError> = try engine.finish_upload(mut upload)
+        let outcome: Result<(), UploadError> = try engine.finish_upload(move upload)
 
         // Assert: the blob is refused and its partial file is gone.
         assert outcome is .Err(.DigestMismatch)
@@ -81,6 +90,7 @@ test "BlobUpload.append_moreThanDeclaredSize_fails" {
         // Assert: they are refused before anything is written.
         assert outcome is .Err(.DigestMismatch)
         assert upload.written() == 0
+        BlobUpload.discard(move upload)
     }
 }
 

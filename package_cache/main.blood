@@ -3,7 +3,7 @@ namespace package_cache
 
 priv const LOOPBACK_ADDRESS: u32 = 0x7f00_0001
 
-/// Remote cache for Buck2 builds.
+/// Remote cache for Weld builds.
 @derive(cli.Command)
 @cli.Command(name: "package-cache")
 priv enum Command {
@@ -21,6 +21,8 @@ priv enum Command {
         version_salt: Option<str>,
         @cli.Command(help: "Save new entries in the store when the server is flushed")
         writable: bool,
+        @cli.Command(help: "Maximum gap in KiB bridged when coalescing Range reads (0 = contiguous only, default 512)")
+        max_range_gap_kib: Option<u64>,
     },
     @cli.Command(help: "Save new data, print a summary and stop the server")
     Flush {
@@ -33,7 +35,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         let command: Command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(move usage) }
         let failure: Option<str> = match command {
-            .Serve { port, work_dir, store, key_prefix, version_salt, writable } => serve(port, work_dir, StoreOptions { store, key_prefix, version_salt, writable }),
+            .Serve { port, work_dir, store, key_prefix, version_salt, writable, max_range_gap_kib } =>
+                serve(port, work_dir, StoreOptions { store, key_prefix, version_salt, writable, max_range_gap_kib }),
             .Flush { port } => flush_server(port),
         }
         let .Some(reason) = failure else { return 0u8 }
@@ -48,6 +51,7 @@ priv struct StoreOptions {
     priv key_prefix: Option<str>
     priv version_salt: Option<str>
     priv writable: bool
+    priv max_range_gap_kib: Option<u64>
 }
 
 /// Why the server could not start.
@@ -92,7 +96,21 @@ priv fn open_engine(work_dir: str, options: StoreOptions) -> Engine
         return Engine.open(work_dir) catch { error => fail directory_error(error) }
     }
     let config: gha_store.GhaStoreConfig = read_store_config(options)?
-    Engine.open_remote(work_dir, gha_store.GhaStore.new(move config), options.writable) catch { error => fail directory_error(error) }
+    let max_range_gap_bytes: Option<u64> = if options.max_range_gap_kib is .Some(kib) { .Some(parse_max_range_gap_bytes(kib)?) } else { .None }
+    try {
+        if max_range_gap_bytes is .Some(bytes) {
+            Engine.open_remote_with_max_range_gap(work_dir, gha_store.GhaStore.new(move config), options.writable, bytes)?
+        } else {
+            Engine.open_remote(work_dir, gha_store.GhaStore.new(move config), options.writable)?
+        }
+    } catch { error => fail directory_error(error) }
+}
+
+priv fn parse_max_range_gap_bytes(kib: u64) -> u64 fails { StartError } {
+    if kib > std.u64.MAX / 1024 {
+        fail StartError { reason: "--max-range-gap-kib is too large" }
+    }
+    kib * 1024
 }
 
 /// Combines the options with the credentials that GitHub puts into the environment of a job.

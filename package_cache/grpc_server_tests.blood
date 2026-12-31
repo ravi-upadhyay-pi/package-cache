@@ -231,7 +231,7 @@ priv fn serve_clients(engine: Engine, gate: CallGate, listener: std.os.Fd, count
     }
 }
 
-priv fn serve_client(engine: Engine, gate: CallGate, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } {
+priv fn serve_client(engine: Engine, gate: CallGate, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
     let .Some(peer) = move accepted else { return }
     let _ = serve_connection(engine, gate, move peer)

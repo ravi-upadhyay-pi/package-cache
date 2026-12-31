@@ -8,6 +8,7 @@ priv const DEFAULT_LIMITS: UploadLimits = UploadLimits { single_request: 32 * 10
 priv const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024
 priv const MAX_REPLY_BYTES: u64 = 64 * 1024
 priv const LOOKUP_WORKERS: u64 = 8
+priv const UPLOAD_WORKERS: u64 = 4
 priv const MAX_ATTEMPTS: u64 = 4
 priv const RETRY_DELAY_MS: u64 = 250
 priv const RATE_LIMIT_DELAY_MS: u64 = 1_000
@@ -137,7 +138,7 @@ pub fn GhaStore.load_index(store: GhaStore) -> Option<Vec<u8>> needs { http.Clie
 }
 
 /// Saves a new index, which later calls of [[GhaStore.load_index]] return.
-pub fn GhaStore.save_index(store: GhaStore, bytes: [u8]) needs { http.Client, std.sys.Clock } fails { StoreError } {
+pub fn GhaStore.save_index(store: GhaStore, bytes: [u8]) needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
     let content_hash: str = std.enc.hex_32(std.crypto.sha256(bytes))
     let key: str = "${store.index_prefix()}${store.config.run_id}-${content_hash[0..8]}"
     if upload(store, key, bytes, DEFAULT_LIMITS)? {
@@ -149,15 +150,24 @@ pub fn GhaStore.save_index(store: GhaStore, bytes: [u8]) needs { http.Client, st
     }
 }
 
-/// Returns which of `ids` are not stored. Cached URLs are skipped without cloning them, and the others can then be
-/// read without another lookup.
+/// Returns which of `ids` are not stored. Cached URLs are skipped without cloning them, and uncached packs are
+/// validated concurrently (bounded by [[LOOKUP_WORKERS]]) so they can then be read without another lookup.
 pub fn GhaStore.find_missing_packs(store: GhaStore, ids: [PackId]) -> Set<PackId>
-    needs { http.Client, std.sys.Clock } fails { StoreError } {
-    let missing: Set<PackId> = Set.new()
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
     let seen: Set<PackId> = Set.new()
+    let uncached: Vec<PackId> = []
     for id in ids {
-        if seen.insert(id.clone()) && !store.has_cached_url(id) && store.fetch_pack_url(id)? is .None {
-            let _ = missing.insert(id.clone())
+        if seen.insert(id.clone()) && !store.has_cached_url(id) {
+            uncached.push(id.clone())
+        }
+    }
+    let results: Vec<bool> = std.tasks.all_n<bool, StoreError>(uncached.len(), LOOKUP_WORKERS, { index =>
+        try { store.fetch_pack_url(uncached[index])?.is_none() }
+    })?
+    let missing: Set<PackId> = Set.new()
+    for index in 0..uncached.len() {
+        if results[index] {
+            let _ = missing.insert(uncached[index].clone())
         }
     }
     missing
@@ -165,7 +175,7 @@ pub fn GhaStore.find_missing_packs(store: GhaStore, ids: [PackId]) -> Set<PackId
 
 /// Uploads one pack. Returns `false` if its key is already taken. The other upload may still be running or may
 /// have failed, so only [[GhaStore.find_missing_packs]] tells whether the pack can be read.
-pub fn GhaStore.put_pack(store: GhaStore, id: PackId, bytes: [u8]) -> bool needs { http.Client, std.sys.Clock } fails { StoreError } {
+pub fn GhaStore.put_pack(store: GhaStore, id: PackId, bytes: [u8]) -> bool needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
     upload(store, store.pack_key(id), bytes, DEFAULT_LIMITS)?
 }
 
@@ -266,7 +276,7 @@ priv fn GhaStore.look_up_url(store: GhaStore, key: str, restore_keys: [str]) -> 
 }
 
 /// Creates the entry `key`. Returns `false` if the key is already taken.
-priv fn upload(store: GhaStore, key: str, bytes: [u8], limits: UploadLimits) -> bool needs { http.Client, std.sys.Clock } fails { StoreError } {
+priv fn upload(store: GhaStore, key: str, bytes: [u8], limits: UploadLimits) -> bool needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
     let .Some(url) = store.reserve(key)? else { return false }
     if bytes.len() <= limits.single_request {
         store.put_blob(url, bytes)?
@@ -302,18 +312,24 @@ priv fn GhaStore.put_blob(store: GhaStore, url: str, bytes: [u8]) needs { http.C
     require_success("upload", store.send(typed, .Other)?)?
 }
 
-/// Uploads `bytes` in blocks of `block_size`, then joins them into one blob.
-priv fn GhaStore.put_blocks(store: GhaStore, url: str, bytes: [u8], block_size: u64) needs { http.Client, std.sys.Clock } fails { StoreError } {
-    let block_list: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>"
-    let start: u64 = 0
-    while start < bytes.len() {
+/// Uploads `bytes` in blocks of `block_size` concurrently, then joins them into one blob in order.
+priv fn GhaStore.put_blocks(store: GhaStore, url: str, bytes: [u8], block_size: u64)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { StoreError } {
+    let block_count: u64 = (bytes.len() + block_size - 1) / block_size
+    let block_ids: Vec<str> = std.tasks.all_n<str, StoreError>(block_count, UPLOAD_WORKERS, { index =>
+        let start: u64 = index * block_size
         let end: u64 = std.num.min<u64>(start + block_size, bytes.len())
         // Azure requires ids of equal length. Nine digits encode without padding, so the id is safe in a URL.
-        let block_id: str = std.enc.base64_str("${100_000_000 + start / block_size}", std.enc.Base64.Standard)
+        let block_id: str = std.enc.base64_str("${100_000_000 + index}", std.enc.Base64.Standard)
         let request: http.ClientRequest = http.ClientRequest.put("${url}&comp=block&blockid=${block_id}").with_bytes_body(bytes[start..end].to_vec())
-        require_success("block upload", store.send(request.with_timeout(BLOB_TIMEOUT), .Other)?)?
+        try {
+            require_success("block upload", store.send(request.with_timeout(BLOB_TIMEOUT), .Other)?)?
+            block_id
+        }
+    })?
+    let block_list: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>"
+    for block_id in block_ids {
         block_list.push("<Latest>${block_id}</Latest>")
-        start = end
     }
     block_list.push("</BlockList>")
     let commit: http.ClientRequest = http.ClientRequest.put("${url}&comp=blocklist").with_text_body(block_list).with_timeout(BLOB_TIMEOUT)

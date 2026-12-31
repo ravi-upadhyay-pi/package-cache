@@ -13,8 +13,11 @@ priv fn to_proto(digest: Digest) -> build.bazel.remote.execution.v2.Digest {
 priv fn upload_blob(engine: Engine, bytes: [u8]) -> Digest needs { std.sys.Fs } fails { UploadError } {
     let digest: Digest = digest_of(bytes)
     let upload: BlobUpload = engine.begin_upload(digest)?
-    upload.append(bytes)?
-    engine.finish_upload(mut upload)?
+    if (try upload.append(bytes)) is .Err(error) {
+        BlobUpload.discard(move upload)
+        fail error
+    }
+    engine.finish_upload(move upload)?
     digest
 }
 
@@ -23,7 +26,17 @@ priv fn patterned_bytes(size: u64) -> Vec<u8> {
     [((i * 31 + i / 251) % 256).to_u8() for i in 0..size]
 }
 
-priv const TARGET_DIR: str = "buck-out/v2/gen/root/0123456789abcdef"
+priv const REPO_HASH: str = "89abcdef"
+priv const TARGET_DIR: str = "weld-out/gen/01234567/89abcdef"
+
+/// Builds a canonical Weld generated output path for `package_dir`, `target`, and `short_path`.
+priv fn weld_output_path(package_dir: str, target: str, short_path: str) -> str {
+    if package_dir.is_empty() {
+        return "${TARGET_DIR}/0/_root/${target}/${short_path}"
+    }
+    let depth: u64 = package_dir.split("/").len()
+    "${TARGET_DIR}/${depth}/${package_dir}/${target}/${short_path}"
+}
 
 /// Encodes the result of an action with one output file.
 priv fn file_result(path: str, file: Digest) -> Vec<u8> {
@@ -74,13 +87,13 @@ priv fn build(engine: Engine) -> BuildOutputs needs { std.sys.Fs } fails { Uploa
     let tree: Digest = upload_blob(engine, tree_of(top, nested).view_of())?
     let file_action: Digest = digest_of(b"file action")
     let directory_action: Digest = digest_of(b"directory action")
-    engine.put_action_result(file_action, file_result("${TARGET_DIR}/a/__file__/out", file))
-    engine.put_action_result(directory_action, directory_result("${TARGET_DIR}/b/__directory__/out", tree))
+    engine.put_action_result(file_action, file_result(weld_output_path("a", "file", "out"), file))
+    engine.put_action_result(directory_action, directory_result(weld_output_path("b", "directory", "out"), tree))
     BuildOutputs { file_action, directory_action, tree: tree.clone(), blobs: [file, top, nested, tree] }
 }
 
 priv fn save_build(base_url: str, directory: str) -> BuildOutputs
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, UploadError, FlushError } {
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, UploadError, FlushError } {
     let first: Engine = Engine.open_remote("${directory}/first", store_at(base_url), true)?
     defer Engine.release(move first)
     let built: BuildOutputs = build(first)?
@@ -91,7 +104,7 @@ priv fn save_build(base_url: str, directory: str) -> BuildOutputs
 priv fn has_blob(engine: Engine, digest: Digest) -> bool {
     std.sync.Shared.with_mutex(engine.state, { state =>
         let fetched: Option<u64> = if state.fetched_blobs.get_view(digest.hash) is .Some(entry) { .Some(entry.size) } else { .None }
-        digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || fetched == .Some(digest.size) || state.index.locate(digest).is_some()
+        digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || fetched == .Some(digest.size) || state.index.locate_chunk(digest).is_some()
     })
 }
 
