@@ -7,13 +7,13 @@ test "Engine.flush_thenOpenRemote_restoresFilesAndDirectories" {
             // Arrange: a run that stored a file and a directory.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let built: BuildOutputs = build(first)?
             let saved: RunSummary = first.flush()?
 
             // Act: read everything in a second run.
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let file_result: Option<Vec<u8>> = second.get_action_result(built.file_action)?
             let directory_result: Option<Vec<u8>> = second.get_action_result(built.directory_action)?
@@ -39,7 +39,7 @@ test "Engine.findMissingBlobs_blobOnlyInStore_validatesPackWithoutDownload" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let wrong_size: Digest = Digest { hash: built.blobs[0].hash.clone(), size: built.blobs[0].size + 1 }
 
@@ -66,7 +66,7 @@ test "Engine.openRemote_packDeleted_validatesOnDemandAndEvicts" {
             let calls_before: u64 = fake_gha.FakeGha.traffic().service_calls
 
             // Act: start another run, then ask for the action result.
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             let calls_after_open: u64 = fake_gha.FakeGha.traffic().service_calls
             let file_result: Option<Vec<u8>> = second.get_action_result(built.file_action)?
@@ -96,7 +96,7 @@ test "Engine.openRemote_storeUnavailable_startsEmptyAndNeverSaves" {
             fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
 
             // Act: build something new in that run and flush it.
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             let digest: Digest = upload_blob(second, b"new")?
             second.put_action_result(digest, file_result("out", digest))
@@ -121,11 +121,11 @@ test "Engine.openRemote_damagedIndex_startsEmptyAndSavesAgain" {
             store.save_index(b"garbage")?
 
             // Act: run a build there, then start another run.
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let built: BuildOutputs = build(first)?
             let _ = first.flush()?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
 
             // Assert: the new index has replaced the damaged one.
@@ -152,7 +152,7 @@ test "Engine.getActionResult_oldEntry_refreshesAction" {
             store.save_index(aged.encode("${directory.path()}/aged")?.view_of())?
 
             // Act: use one of the results in a run that builds nothing.
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             let _ = second.get_action_result(built.file_action)?
             let _ = second.flush()?
@@ -175,10 +175,10 @@ test "Engine.flush_unchangedAndOrphanOnly_skipsIndexAndOrphanUpload" {
             let keys_before: u64 = fake_gha.FakeGha.keys().len()
 
             // Act: flush with no changes, then flush with only an orphan upload and an incomplete action.
-            let idle: Engine = Engine.open_remote("${directory.path()}/idle", store_at(base_url), true)?
+            let idle: Engine = Engine.open_remote_with_options("${directory.path()}/idle", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move idle)
             let idle_summary: RunSummary = idle.flush()?
-            let orphan_run: Engine = Engine.open_remote("${directory.path()}/orphan", store_at(base_url), true)?
+            let orphan_run: Engine = Engine.open_remote_with_options("${directory.path()}/orphan", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move orphan_run)
             let _ = upload_blob(orphan_run, b"orphan-blob")?
             orphan_run.put_action_result(digest_of(b"incomplete"), file_result("out", digest_of(b"missing-blob")))
@@ -198,7 +198,7 @@ test "Engine.flush_mixedStagedAndFetchedEvictedAction_skipsWithoutUploadingOrpha
             // Arrange: one pack holding a small blob and a second chunk; fetch the small blob, then expire+delete the pack and evict it via the second chunk.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let small: Digest = upload_blob(first, b"small")?
             let large: Digest = upload_blob(first, std.sys.Random.bytes(CHUNK_SIZE_THRESHOLD)?.view_of())?
@@ -209,7 +209,7 @@ test "Engine.flush_mixedStagedAndFetchedEvictedAction_skipsWithoutUploadingOrpha
                 ],
             }))
             let _ = first.flush()?
-            let writer: Engine = Engine.open_remote("${directory.path()}/writer", store_at(base_url), true)?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move writer)
             let _ = read(writer, small)?
             fake_gha.FakeGha.delete_entry(pack_keys()[0])
@@ -242,11 +242,11 @@ test "Engine.flush_twoDisjointHitSetsSameDay_skipsThenSavesNextDay" {
             let keys_after_save: u64 = fake_gha.FakeGha.keys().len()
 
             // Act: two runs on the same UTC day hit disjoint action sets.
-            let same_day_a: Engine = Engine.open_remote("${directory.path()}/day-a", store_at(base_url), true)?
+            let same_day_a: Engine = Engine.open_remote_with_options("${directory.path()}/day-a", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move same_day_a)
             let _ = same_day_a.get_action_result(built.file_action)?
             let summary_a: RunSummary = same_day_a.flush()?
-            let same_day_b: Engine = Engine.open_remote("${directory.path()}/day-b", store_at(base_url), true)?
+            let same_day_b: Engine = Engine.open_remote_with_options("${directory.path()}/day-b", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move same_day_b)
             let _ = same_day_b.get_action_result(built.directory_action)?
             let summary_b: RunSummary = same_day_b.flush()?
@@ -266,11 +266,11 @@ test "Engine.flush_twoDisjointHitSetsSameDay_skipsThenSavesNextDay" {
             store.save_index(aged.encode("${directory.path()}/aged")?.view_of())?
 
             // Act: hit only the first action on the new UTC day, then hit the second action on the same UTC day again.
-            let next_day: Engine = Engine.open_remote("${directory.path()}/next-day", store_at(base_url), true)?
+            let next_day: Engine = Engine.open_remote_with_options("${directory.path()}/next-day", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move next_day)
             let _ = next_day.get_action_result(built.file_action)?
             let summary_next: RunSummary = next_day.flush()?
-            let repeat_day: Engine = Engine.open_remote("${directory.path()}/repeat-day", store_at(base_url), true)?
+            let repeat_day: Engine = Engine.open_remote_with_options("${directory.path()}/repeat-day", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move repeat_day)
             let _ = repeat_day.get_action_result(built.file_action)?
             let summary_repeat: RunSummary = repeat_day.flush()?
@@ -290,7 +290,7 @@ test "Engine.flush_readOnly_servesUploadsButSavesNothing" {
             // Arrange: a run that may not save the cache.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
             let built: BuildOutputs = build(reader)?
 
@@ -313,7 +313,7 @@ test "Engine.flush_actionWithUnknownBlobs_skipsOnlyThatAction" {
             // Arrange: a complete build, a result with a missing file blob, one with a missing tree, and one with an unreadable tree.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let built: BuildOutputs = build(first)?
             let garbage: Digest = upload_blob(first, b"\xff\xff")?
@@ -323,7 +323,7 @@ test "Engine.flush_actionWithUnknownBlobs_skipsOnlyThatAction" {
 
             // Act: flush, and start another run.
             let summary: RunSummary = first.flush()?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
 
             // Assert: only the complete results were saved.
@@ -343,13 +343,13 @@ test "Engine.flush_treeOnlyInStore_savesNewAction" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             second.put_action_result(digest_of(b"new action"), directory_result("out", built.tree))
 
             // Act: flush it, and start a third run.
             let summary: RunSummary = second.flush()?
-            let third: Engine = Engine.open_remote("${directory.path()}/third", store_at(base_url), false)?
+            let third: Engine = Engine.open_remote_with_options("${directory.path()}/third", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move third)
 
             // Assert: the action was saved without uploading anything again.
@@ -367,7 +367,7 @@ test "Engine.flush_remoteTreeUnavailable_failsWithoutSkippingOrSaving" {
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
             let keys_before: Vec<str> = fake_gha.FakeGha.keys()
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             second.put_action_result(digest_of(b"new action"), directory_result("out", built.tree))
             fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 4)
@@ -376,7 +376,7 @@ test "Engine.flush_remoteTreeUnavailable_failsWithoutSkippingOrSaving" {
             let failed: Result<RunSummary, FlushError> = try second.flush()
             let keys_after_failure: Vec<str> = fake_gha.FakeGha.keys()
             let retried: RunSummary = second.flush()?
-            let third: Engine = Engine.open_remote("${directory.path()}/third", store_at(base_url), false)?
+            let third: Engine = Engine.open_remote_with_options("${directory.path()}/third", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move third)
 
             // Assert: the transient read error failed flush instead of skipping the action, and recovery saves it.
@@ -394,9 +394,9 @@ test "Engine.flush_packStoredByOtherRun_usesIt" {
             // Arrange: two runs that start empty and build the same.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             let _ = build(first)?
             let built: BuildOutputs = build(second)?
@@ -406,7 +406,7 @@ test "Engine.flush_packStoredByOtherRun_usesIt" {
             let summary: RunSummary = second.flush()?
 
             // Assert: it refers to the existing pack.
-            let third: Engine = Engine.open_remote("${directory.path()}/third", store_at(base_url), false)?
+            let third: Engine = Engine.open_remote_with_options("${directory.path()}/third", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move third)
             assert summary.packs_uploaded == 0
             assert pack_keys().len() == 1
@@ -421,9 +421,9 @@ test "Engine.flush_packReservedButNeverUploaded_failsWithoutSavingIndex" {
             // Arrange: a run whose pack another run has reserved but not uploaded.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             let _ = build(first)?
             let _ = build(second)?
@@ -450,7 +450,7 @@ test "Engine.locateBlob_packDeletedDuringRun_returnsNoneAndForgetsPack" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             fake_gha.FakeGha.delete_entry(pack_keys()[0])
 
@@ -472,11 +472,11 @@ test "Engine.locateBlob_damagedPack_returnsNone" {
             // Arrange: a run whose pack was overwritten with garbage of the same size.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let built: BuildOutputs = build(first)?
             let uploaded: u64 = first.flush()?.traffic.bytes_uploaded
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let _ = fake_gha.FakeGha.write_blob("0", "", true, Vec.filled(uploaded, 7u8).view_of())
 
@@ -497,7 +497,7 @@ test "Engine.locateBlob_storeUnavailable_failsAndLaterSucceeds" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 4)
 
@@ -519,7 +519,7 @@ test "Engine.locateBlob_concurrentReadersOfOneChunk_downloadOnce" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let blobs: Vec<Digest> = built.blobs
 
@@ -542,7 +542,7 @@ test "Engine.getActionResult_twoPacks_validatesOnlyNeededPack" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second_run: Engine = Engine.open_remote("${directory.path()}/second_run", store_at(base_url), true)?
+            let second_run: Engine = Engine.open_remote_with_options("${directory.path()}/second_run", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second_run)
             let other: Digest = upload_blob(second_run, b"other")?
             let other_action: Digest = digest_of(b"other action")
@@ -551,7 +551,7 @@ test "Engine.getActionResult_twoPacks_validatesOnlyNeededPack" {
             fake_gha.FakeGha.delete_entry(pack_keys()[1])
 
             // Act: look up only the first action in a third run.
-            let third: Engine = Engine.open_remote("${directory.path()}/third", store_at(base_url), false)?
+            let third: Engine = Engine.open_remote_with_options("${directory.path()}/third", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move third)
             let found: Option<Vec<u8>> = third.get_action_result(built.file_action)?
             let summary: RunSummary = third.flush()?
@@ -571,7 +571,7 @@ test "Engine.getActionResult_storeUnavailable_failsWithoutEvicting" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
 
@@ -594,7 +594,7 @@ test "Engine.findMissingBlobs_storeUnavailable_failsWithoutEvictingAndRecovers" 
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
 
@@ -617,7 +617,7 @@ test "Engine.getActionResult_concurrentCallsForOnePack_shareOneLookupAndEvictOnc
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             fake_gha.FakeGha.delay_lookups(150)
 
@@ -625,7 +625,7 @@ test "Engine.getActionResult_concurrentCallsForOnePack_shareOneLookupAndEvictOnc
             let hit_results: Vec<Result<Option<Vec<u8>>, ReadError>> = std.tasks.run_workers(16, { _: u64 => try second.get_action_result(built.file_action) })
             let hit_summary: RunSummary = second.flush()?
             fake_gha.FakeGha.delete_entry(pack_keys()[0])
-            let third: Engine = Engine.open_remote("${directory.path()}/third", store_at(base_url), false)?
+            let third: Engine = Engine.open_remote_with_options("${directory.path()}/third", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move third)
             let miss_results: Vec<Result<Option<Vec<u8>>, ReadError>> = std.tasks.run_workers(16, { _: u64 => try third.get_action_result(built.file_action) })
             let miss_summary: RunSummary = third.flush()?
@@ -651,7 +651,7 @@ test "Engine.findMissingBlobs_deletedPack_reportsMissingAndAllowsReupload" {
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
             fake_gha.FakeGha.delete_entry(pack_keys()[0])
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             let staged: Digest = upload_blob(second, b"staged")?
             let requested: Vec<Digest> = [built.blobs[0].clone(), built.blobs[1].clone(), digest_of(b""), staged]
@@ -682,7 +682,7 @@ test "Engine.getActionResult_newActionWithMissingOrValidOutputs_validatesReferen
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let valid_run: Engine = Engine.open_remote("${directory.path()}/valid", store_at(base_url), false)?
+            let valid_run: Engine = Engine.open_remote_with_options("${directory.path()}/valid", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move valid_run)
             let reuse_tree: Digest = digest_of(b"reuse valid tree")
             let missing_file: Digest = digest_of(b"missing file")
@@ -693,7 +693,7 @@ test "Engine.getActionResult_newActionWithMissingOrValidOutputs_validatesReferen
             let valid_hit: Option<Vec<u8>> = valid_run.get_action_result(reuse_tree)?
             let missing_hit: Option<Vec<u8>> = valid_run.get_action_result(missing_file)?
             fake_gha.FakeGha.delete_entry(pack_keys()[0])
-            let evicted_run: Engine = Engine.open_remote("${directory.path()}/evicted", store_at(base_url), false)?
+            let evicted_run: Engine = Engine.open_remote_with_options("${directory.path()}/evicted", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move evicted_run)
             let dead_remote_tree: Digest = digest_of(b"dead remote tree")
             let staged_tree: Digest = upload_blob(evicted_run, tree_of(built.blobs[1], built.blobs[2]).view_of())?
@@ -723,7 +723,7 @@ test "Engine.flush_demandChunkUtilization_countsUniqueFullBlobsOnly" {
             for blob in built.blobs {
                 total_chunk_bytes += blob.size
             }
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let staged: Digest = upload_blob(second, b"staged-only")?
 
@@ -749,7 +749,7 @@ test "Engine.flush_directUploadCollidingWithDeletedPack_uploadsStagedCopyAndRest
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let _ = save_build(base_url, directory.path())?
-            let other_run: Engine = Engine.open_remote("${directory.path()}/other", store_at(base_url), true)?
+            let other_run: Engine = Engine.open_remote_with_options("${directory.path()}/other", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move other_run)
             let other: Digest = upload_blob(other_run, b"unrelated")?
             other_run.put_action_result(digest_of(b"unrelated action"), file_result(weld_output_path("c", "other", "out"), other))
@@ -759,7 +759,7 @@ test "Engine.flush_directUploadCollidingWithDeletedPack_uploadsStagedCopyAndRest
             fake_gha.FakeGha.delete_entry(keys[1])
 
             // Act: upload b"file" directly without FindMissingBlobs, save colliding/missing-stdout/dead-remote actions, and restore.
-            let writer: Engine = Engine.open_remote("${directory.path()}/writer", store_at(base_url), true)?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move writer)
             let file: Digest = upload_blob(writer, b"file")?
             let new_action: Digest = digest_of(b"rebuilt action")
@@ -772,7 +772,7 @@ test "Engine.flush_directUploadCollidingWithDeletedPack_uploadsStagedCopyAndRest
             }))
             writer.put_action_result(dead_other_action, file_result(weld_output_path("c", "other", "out"), other))
             let saved: RunSummary = writer.flush()?
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
             let restored_action: Option<Vec<u8>> = reader.get_action_result(new_action)?
             let skipped_action: Option<Vec<u8>> = reader.get_action_result(missing_log_action)?
@@ -794,7 +794,7 @@ test "Engine.getActionResult_overwrittenDuringValidation_returnsNoneWithoutEvict
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let entered: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new(std.sync.Semaphore.new(0))
             defer std.sync.Shared.release(move entered)
@@ -844,7 +844,7 @@ test "Engine.openRemote_prunedMixedChunkHole_reloadsAndUnpacksLiveBlob" {
             store.save_index(aged.encode("${directory.path()}/aged")?.view_of())?
 
             // Act: read the surviving action's blob from a fresh read-only engine.
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
             let gone: Option<Vec<u8>> = reader.get_action_result(built.file_action)?
             let kept: Option<Vec<u8>> = reader.get_action_result(built.directory_action)?
@@ -875,7 +875,7 @@ test "Engine.waitForClaim_ownerFailsBetweenClaimAndWait_returnsUnavailableWithou
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let .Some(chunk_id) = std.sync.Shared.with_mutex(second.state, { state => state.index.locate_chunk(built.blobs[0]) }) else {
                 assert false
@@ -911,7 +911,7 @@ test "Engine.waitForClaims_firstWaitFails_releasesRemainingWaiters" {
             // Arrange: two in-flight chunks claimed by separate owners, then waited on together.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let large_a: Digest = upload_blob(first, std.sys.Random.bytes(CHUNK_SIZE_THRESHOLD)?.view_of())?
             let large_b: Digest = upload_blob(first, std.sys.Random.bytes(CHUNK_SIZE_THRESHOLD)?.view_of())?
@@ -922,7 +922,7 @@ test "Engine.waitForClaims_firstWaitFails_releasesRemainingWaiters" {
                 ],
             }))
             let _ = first.flush()?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             let .Some(chunk_a) = std.sync.Shared.with_mutex(second.state, { state => state.index.locate_chunk(large_a) }) else {
                 assert false
@@ -954,6 +954,210 @@ test "Engine.waitForClaims_firstWaitFails_releasesRemainingWaiters" {
             assert waiter_claims.waited.len() == 2
             assert waited_error is .Some(.Unavailable { .. })
             assert waiter_maps_empty
+        })
+    }
+}
+
+test "Engine.getActionResult_lazyMode_makesZeroMetadataCalls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved cache opened in lazy pack validation mode.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let lazy_options: EngineOptions = EngineOptions { pack_validation: .Lazy }
+            let store: gha_store.GhaStore = store_at(base_url)
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", move store, false, lazy_options)?
+            defer Engine.release(move second)
+            let calls_before: u64 = fake_gha.FakeGha.traffic().service_calls
+
+            // Act: look up both cached actions.
+            let file_result: Option<Vec<u8>> = second.get_action_result(built.file_action)?
+            let directory_result: Option<Vec<u8>> = second.get_action_result(built.directory_action)?
+            let calls_after: u64 = fake_gha.FakeGha.traffic().service_calls
+            let summary: RunSummary = second.flush()?
+
+            // Assert: both actions hit with zero metadata calls beyond loading the index.
+            assert file_result is .Some(_) && directory_result is .Some(_)
+            assert calls_after == calls_before
+            assert summary.traffic.metadata_calls == 1
+            assert summary.action_hits == 2
+        })
+    }
+}
+
+test "Engine.getActionResult_lazyModeNewAction_skipsPackValidation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved cache with its pack deleted after opening in lazy mode.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let lazy_options: EngineOptions = EngineOptions { pack_validation: .Lazy }
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, lazy_options)?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.delete_entry(pack_keys()[0])
+            let reused_action: Digest = digest_of(b"reused remote file")
+            let missing_action: Digest = digest_of(b"missing output")
+            second.put_action_result(reused_action, file_result(weld_output_path("a", "reused", "out"), built.blobs[0]))
+            second.put_action_result(missing_action, file_result(weld_output_path("a", "missing", "out"), digest_of(b"absent")))
+            let calls_before: u64 = fake_gha.FakeGha.traffic().service_calls
+
+            // Act: read both new actions.
+            let reused_hit: Option<Vec<u8>> = second.get_action_result(reused_action)?
+            let missing_hit: Option<Vec<u8>> = second.get_action_result(missing_action)?
+            let calls_after: u64 = fake_gha.FakeGha.traffic().service_calls
+            let summary: RunSummary = second.flush()?
+
+            // Assert: in-memory presence is still checked, and pack validation makes zero metadata calls.
+            assert reused_hit is .Some(_)
+            assert missing_hit is .None
+            assert calls_after == calls_before
+            assert summary.traffic.metadata_calls == 1
+        })
+    }
+}
+
+test "Engine.getActionResult_lazyModeEvictedPack_returnsNotFoundOnReadAndEvictsAction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved cache opened in lazy mode whose pack is evicted afterward.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let lazy_options: EngineOptions = EngineOptions { pack_validation: .Lazy }
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, lazy_options)?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.delete_entry(pack_keys()[0])
+            let calls_before: u64 = fake_gha.FakeGha.traffic().service_calls
+
+            // Act: look up the action, try to read its blob, then look up the action again.
+            let initial_hit: Option<Vec<u8>> = second.get_action_result(built.file_action)?
+            let calls_after_get: u64 = fake_gha.FakeGha.traffic().service_calls
+            let read_path: Option<str> = second.locate_blob(built.blobs[0], built.blobs[0].size)?
+            let second_lookup: Option<Vec<u8>> = second.get_action_result(built.file_action)?
+            let summary: RunSummary = second.flush()?
+
+            // Assert: the first lookup hits with zero metadata calls, the read misses and evicts the pack, and the next lookup misses.
+            assert initial_hit is .Some(_)
+            assert calls_after_get == calls_before
+            assert read_path is .None
+            assert second_lookup is .None
+            assert !has_blob(second, built.blobs[0])
+            assert summary.packs_evicted == 1
+        })
+    }
+}
+
+test "Engine.prefetchBlobs_lazyModeEvictedPack_evictsPackAndReturnsNotFound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved cache opened in lazy mode whose pack is deleted before BatchReadBlobs.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let lazy_options: EngineOptions = EngineOptions { pack_validation: .Lazy }
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, lazy_options)?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.delete_entry(pack_keys()[0])
+            let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(built.blobs[0])] },
+            )
+
+            // Act: read via BatchReadBlobs (prefetch_blobs), then look up the action again.
+            let initial_hit: Option<Vec<u8>> = second.get_action_result(built.file_action)?
+            let reply: Vec<u8> = batch_read_blobs(second, request.view_of())?
+            let second_lookup: Option<Vec<u8>> = second.get_action_result(built.file_action)?
+            let summary: RunSummary = second.flush()?
+
+            // Assert: the batch item reports NOT_FOUND, the pack is evicted, and subsequent lookups miss.
+            let responses: Vec<build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response> =
+                build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+            assert initial_hit is .Some(_)
+            assert (responses[0].status ?? google.rpc.Status {}).code == grpc.Code.NotFound.to_u8().to_i32()
+            assert second_lookup is .None
+            assert summary.packs_evicted == 1
+        })
+    }
+}
+
+test "Engine.findMissingBlobs_lazyReadOnly_makesZeroMetadataCalls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a read-only lazy engine whose saved pack was deleted.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let lazy_options: EngineOptions = EngineOptions { pack_validation: .Lazy }
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, lazy_options)?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.delete_entry(pack_keys()[0])
+            let unknown: Digest = digest_of(b"unknown")
+            let calls_before: u64 = fake_gha.FakeGha.traffic().service_calls
+
+            // Act: query both the indexed blob and an unknown blob.
+            let missing: Vec<Digest> = second.find_missing_blobs([built.blobs[0].clone(), unknown.clone()])?
+            let calls_after: u64 = fake_gha.FakeGha.traffic().service_calls
+            let summary: RunSummary = second.flush()?
+
+            // Assert: read-only lazy mode trusts the index with zero metadata calls.
+            assert missing == [unknown]
+            assert calls_after == calls_before
+            assert summary.traffic.metadata_calls == 1
+            assert summary.packs_evicted == 0
+        })
+    }
+}
+
+test "Engine.findMissingBlobs_lazyWritable_validatesAndEvictsDeletedPack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a writable lazy engine whose saved pack was deleted.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let lazy_options: EngineOptions = EngineOptions { pack_validation: .Lazy }
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, lazy_options)?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.delete_entry(pack_keys()[0])
+            let calls_before: u64 = fake_gha.FakeGha.traffic().service_calls
+
+            // Act: query the blob from the deleted pack.
+            let missing: Vec<Digest> = second.find_missing_blobs([built.blobs[0].clone()])?
+            let calls_after: u64 = fake_gha.FakeGha.traffic().service_calls
+            let summary: RunSummary = second.flush()?
+
+            // Assert: writable lazy mode validates candidate packs so uploads never dangle.
+            assert missing == [built.blobs[0].clone()]
+            assert calls_after == calls_before + 1
+            assert summary.packs_evicted == 1
+        })
+    }
+}
+
+test "Engine.flush_lazyWritableEvictedPack_validatesAndSkipsAction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a writable lazy engine that records a new action referring to a blob from a deleted pack without calling FindMissingBlobs.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let lazy_options: EngineOptions = EngineOptions { pack_validation: .Lazy }
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, lazy_options)?
+            defer Engine.release(move writer)
+            fake_gha.FakeGha.delete_entry(pack_keys()[0])
+            let new_action: Digest = digest_of(b"action referencing evicted blob")
+            writer.put_action_result(new_action, file_result(weld_output_path("a", "reused", "out"), built.blobs[0]))
+
+            // Act: flush the writer and reopen from the saved index.
+            let summary: RunSummary = writer.flush()?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+
+            // Assert: flush validated candidate packs, evicted the deleted pack, and skipped the dangling action.
+            assert summary.packs_evicted == 1
+            assert summary.actions_skipped == 1
+            assert reader.get_action_result(new_action)? is .None
         })
     }
 }

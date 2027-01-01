@@ -30,12 +30,29 @@ pub struct Engine {
     priv remote: Option<Remote>
 }
 
+/// How remote packs are checked before cached metadata is returned to clients.
+@derive(Copy, std.Eq, std.Show)
+pub enum PackValidation {
+    /// Validate referenced packs against the remote store on `GetActionResult` and `FindMissingBlobs`.
+    Eager,
+    /// Trust indexed packs on `GetActionResult` and read-only `FindMissingBlobs`, evicting missing packs on read.
+    Lazy,
+}
+
+/// Optional settings for opening a remote [[Engine]].
+@derive(Copy, std.Eq, std.Show)
+pub struct EngineOptions {
+    pub max_range_gap_bytes: u64 = DEFAULT_MAX_RANGE_GAP_BYTES
+    pub pack_validation: PackValidation = .Eager
+}
+
 /// Where the cache is kept between runs.
 priv struct Remote {
     priv store: gha_store.GhaStore
     priv writable: bool
     /// False if a saved index may exist that could not be read. It must not be replaced then.
     priv index_loaded: bool
+    priv pack_validation: PackValidation
 }
 
 priv struct EngineState {
@@ -131,14 +148,8 @@ pub fn Engine.open(work_dir: str) -> Engine needs { std.sys.Fs, std.sys.Random }
     new_engine(work_dir, run_id, Index {}, .None, RunSummary {}, DEFAULT_MAX_RANGE_GAP_BYTES)
 }
 
-/// Like [[Engine.open]], but starts with what `store` holds and, if `writable`, saves the cache there at the end.
-pub fn Engine.open_remote(work_dir: str, move store: gha_store.GhaStore, writable: bool) -> Engine
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
-    Engine.open_remote_with_max_range_gap(work_dir, move store, writable, DEFAULT_MAX_RANGE_GAP_BYTES)?
-}
-
-/// Like [[Engine.open_remote]], configuring the maximum gap in bytes bridged when coalescing `Range` reads.
-pub fn Engine.open_remote_with_max_range_gap(work_dir: str, move store: gha_store.GhaStore, writable: bool, max_range_gap_bytes: u64) -> Engine
+/// Like [[Engine.open]], but starts with what `store` holds, applies `options`, and if `writable`, saves the cache there at the end.
+pub fn Engine.open_remote_with_options(work_dir: str, move store: gha_store.GhaStore, writable: bool, options: EngineOptions) -> Engine
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     errdefer gha_store.GhaStore.release(move store)
     let started_ns: u64 = std.sys.Clock.now()
@@ -146,7 +157,7 @@ pub fn Engine.open_remote_with_max_range_gap(work_dir: str, move store: gha_stor
     let loaded: LoadedIndex = load_index(store, database_path(work_dir, run_id))?
     let index_loaded: bool = loaded.index.is_some()
     let summary: RunSummary = RunSummary { index_bytes_loaded: loaded.bytes_loaded, startup_ms: (std.sys.Clock.now() - started_ns) / 1_000_000 }
-    new_engine(work_dir, run_id, loaded.index ?? Index {}, .Some(Remote { store, writable, index_loaded }), summary, max_range_gap_bytes)
+    new_engine(work_dir, run_id, loaded.index ?? Index {}, .Some(Remote { store, writable, index_loaded, pack_validation: options.pack_validation }), summary, options.max_range_gap_bytes)
 }
 
 pub fn Engine.release(move engine: Engine) {
@@ -167,7 +178,7 @@ pub fn Engine.is_writable(engine: Engine) -> bool {
     if engine.remote is .Some(remote) { remote.writable && remote.index_loaded } else { true }
 }
 
-/// Returns the encoded `ActionResult` saved for `action`, if any, after verifying that the packs it needs still exist.
+/// Returns the encoded `ActionResult` saved for `action`, if any, verifying needed packs in eager mode.
 pub fn Engine.get_action_result(engine: Engine, action: Digest) -> Option<Vec<u8>>
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ReadError } {
     let is_remote: bool = engine.remote.is_some()
@@ -184,14 +195,14 @@ pub fn Engine.get_action_result(engine: Engine, action: Digest) -> Option<Vec<u8
         .Missing => .None,
         .New { data } => {
             let .Some(remote) = engine.remote else { return .Some(data) }
-            let valid: bool = engine.validate_new_action(remote.store, action.hash, data.view_of())?
+            let valid: bool = engine.validate_new_action(remote, action.hash, data.view_of())?
             std.sync.Shared.with_mutex(engine.state, { mut state =>
                 if valid { state.summary.action_hits += 1 } else { state.summary.action_misses += 1 }
             })
             if valid { .Some(data) } else { .None }
         },
         .Remote { data, pack_ids } => {
-            if engine.remote is .Some(remote) {
+            if engine.remote is .Some(remote) && remote.pack_validation == .Eager {
                 engine.validate_packs(remote.store, pack_ids.view_of())?
             }
             let now_unix: i64 = unix_now()
@@ -216,20 +227,20 @@ pub fn Engine.put_action_result(engine: Engine, action: Digest, move action_resu
     })
 }
 
-/// Returns which of `digests` are missing after validating only the remote packs that could satisfy them.
+/// Returns which of `digests` are missing, validating candidate remote packs in eager mode or when writable.
 pub fn Engine.find_missing_blobs(engine: Engine, digests: [Digest]) -> Vec<Digest>
     needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { ReadError } {
-    if engine.remote is .Some(remote) {
+    if engine.remote is .Some(remote) && (remote.pack_validation == .Eager || engine.is_writable()) {
         let packs: Vec<gha_store.PackId> = std.sync.Shared.with_mutex(engine.state, { mut state =>
             state.summary.find_missing_rpcs += 1
             state.candidate_packs(digests)
         })
         engine.validate_packs(remote.store, packs.view_of())?
-        return std.sync.Shared.with_mutex(engine.state, { state => [digest.clone() for digest in digests if !state.has_blob_in_state(digest)] })
+        return std.sync.Shared.with_mutex(engine.state, { state => missing_blobs_in_state(state, digests) })
     }
     std.sync.Shared.with_mutex(engine.state, { mut state =>
         state.summary.find_missing_rpcs += 1
-        [digest.clone() for digest in digests if !state.has_blob_in_state(digest)]
+        missing_blobs_in_state(state, digests)
     })
 }
 
@@ -462,20 +473,24 @@ priv fn Engine.validate_packs(engine: Engine, store: gha_store.GhaStore, pack_id
     std.sync.Shared.with_mutex(engine.state, { mut state => state.evict_packs(missing) })
 }
 
-/// Verifies that a result saved in this run only refers to readable outputs and valid packs.
-priv fn Engine.validate_new_action(engine: Engine, store: gha_store.GhaStore, action_hash: str, data: [u8]) -> bool
+/// Verifies that a result saved in this run only refers to readable outputs and, in eager mode, valid packs.
+priv fn Engine.validate_new_action(engine: Engine, remote: Remote, action_hash: str, data: [u8]) -> bool
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ReadError } {
     let outputs: Vec<OutputBlob> = engine.read_outputs(data) catch {
         OutputError.Unreadable { .. } | OutputError.Missing { .. } => return false,
         OutputError.Read { error } => fail error,
     }
     let (all_known, packs): (bool, Vec<gha_store.PackId>) = std.sync.Shared.with_mutex(engine.state, { state =>
-        (!outputs.any({ output => !state.has_blob_in_state(output.digest) }), state.output_candidate_packs(outputs.view_of()))
+        let known: bool = !outputs.any({ output => !state.has_blob_in_state(output.digest) })
+        let candidates: Vec<gha_store.PackId> = if known && remote.pack_validation == .Eager { state.output_candidate_packs(outputs.view_of()) } else { [] }
+        (known, candidates)
     })
     if !all_known {
         return false
     }
-    engine.validate_packs(store, packs.view_of())?
+    if remote.pack_validation == .Eager {
+        engine.validate_packs(remote.store, packs.view_of())?
+    }
     std.sync.Shared.with_mutex(engine.state, { state =>
         let .Some(current) = state.new_action_results.get_view(action_hash) else { return false }
         current == data && !outputs.any({ output => !state.has_blob_in_state(output.digest) })
@@ -1499,6 +1514,10 @@ priv fn EngineState.snapshot_action(state: EngineState, action_hash: str) -> Act
     let entry: ActionEntry = state.index.action_results.lookup(action_hash) ?? return .Missing
     let pack_ids: Vec<gha_store.PackId> = state.index.packs_for_blobs(entry.blob_hashes.view_of()) ?? return .Missing
     .Remote { data: entry.data, pack_ids }
+}
+
+priv fn missing_blobs_in_state(state: EngineState, digests: [Digest]) -> Vec<Digest> {
+    [digest.clone() for digest in digests if !state.has_blob_in_state(digest)]
 }
 
 priv fn EngineState.has_blob_in_state(state: EngineState, digest: Digest) -> bool {

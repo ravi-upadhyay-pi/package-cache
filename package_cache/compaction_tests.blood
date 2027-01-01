@@ -18,7 +18,7 @@ priv fn save_packs(base_url: str, directory: str, start: u64, end: u64) -> RunSu
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, UploadError, FlushError } {
     let summary: RunSummary = RunSummary {}
     for number in start..end {
-        let engine: Engine = Engine.open_remote("${directory}/run-${number}", store_at(base_url), true)?
+        let engine: Engine = Engine.open_remote_with_options("${directory}/run-${number}", store_at(base_url), true, EngineOptions {})?
         defer Engine.release(move engine)
         save_result(engine, number)?
         summary = engine.flush()?
@@ -107,7 +107,7 @@ test "Engine.flush_nineSmallPacks_combinesThem" {
 
             // Act: add a ninth one, then read everything in another run.
             let summary: RunSummary = save_packs(base_url, directory.path(), 8, 9)?
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
             let complete: bool = has_results(reader, 0, 9)?
 
@@ -127,7 +127,7 @@ test "Engine.flush_combinedPacks_keepsTreesAndLogsButDropsUnneededBlobs" {
             // Arrange: a run with a file, a directory, an action with logs, and an orphan blob.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let built: BuildOutputs = build(first)?
             let stdout: Digest = upload_blob(first, b"stdout")?
@@ -140,7 +140,7 @@ test "Engine.flush_combinedPacks_keepsTreesAndLogsButDropsUnneededBlobs" {
 
             // Act: add packs until they are combined, and start another run.
             let summary: RunSummary = save_packs(base_url, directory.path(), 0, 8)?
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
 
             // Assert: every live blob including tree and logs is still there, and the orphan is gone.
@@ -165,13 +165,13 @@ test "Engine.flush_actionNeedsLargeAndSmallPack_keepsLargePackIntact" {
             // Arrange: a large pack plus an action referencing both it and a small pack.
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let large: Digest = upload_blob(first, std.sys.Random.bytes(9 * 1024 * 1024)?.view_of())?
             first.put_action_result(digest_of(b"large"), file_result("out", large))
             let _ = first.flush()?
             let large_pack_key: str = pack_keys()[0]
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             let small: Digest = upload_blob(second, b"small")?
             second.put_action_result(digest_of(b"both"), build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
@@ -215,7 +215,7 @@ test "Engine.flush_blobsWereRead_groupsObservedByPackageApartFromUnobserved" {
                 blobs.push(digest)
             }
             store.save_index(index.encode("${directory.path()}/seed")?.view_of())?
-            let last: Engine = Engine.open_remote("${directory.path()}/last", store_at(base_url), true)?
+            let last: Engine = Engine.open_remote_with_options("${directory.path()}/last", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move last)
             let _ = read(last, blobs[0])?
             let _ = read(last, blobs[1])?
@@ -250,7 +250,7 @@ test "Engine.flush_observedOnlyChange_skipsIndexUpload" {
             index.saved_day = unix_now() / 86_400 + 1
             store.save_index(index.encode("${directory.path()}/pinned")?.view_of())?
             let keys_before: u64 = fake_gha.FakeGha.keys().len()
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), true)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move reader)
             let _ = read(reader, built.blobs[0])?
 
@@ -441,7 +441,7 @@ test "Engine.flush_multiPackNoGain_doesNotReformAndAllowsSoloRetryAcrossReload" 
             store.save_index(index.encode("${directory.path()}/seeded")?.view_of())?
 
             // Act: flush without new packs; merge marker prevents reforming (id_a, id_b) while allowing id_a solo.
-            let writer: Engine = Engine.open_remote("${directory.path()}/writer", store_at(base_url), true)?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move writer)
             let summary: RunSummary = writer.flush()?
 
@@ -492,19 +492,19 @@ test "Engine.flush_noGainSoloPackAcrossRuns_marksOnceSkipsRetryAndReclaimsAfterM
             store.save_index(index.encode("${directory.path()}/seeded")?.view_of())?
 
             // Act: Run 1 confirms solo no-gain and saves marker; Run 2 has no writes and skips retrying; Run 3 expires blob_b so more bytes die and solo rewrite succeeds.
-            let r1: Engine = Engine.open_remote("${directory.path()}/r1", store_at(base_url), true)?
+            let r1: Engine = Engine.open_remote_with_options("${directory.path()}/r1", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move r1)
             let s1: RunSummary = r1.flush()?
-            let r2: Engine = Engine.open_remote("${directory.path()}/r2", store_at(base_url), true)?
+            let r2: Engine = Engine.open_remote_with_options("${directory.path()}/r2", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move r2)
             let s2: RunSummary = r2.flush()?
             let aged: Index = saved_index(store, directory.path())?
             aged.refresh_action(action(2).hash, now - 8 * 86_400)
             store.save_index(aged.encode("${directory.path()}/aged")?.view_of())?
-            let r3: Engine = Engine.open_remote("${directory.path()}/r3", store_at(base_url), true)?
+            let r3: Engine = Engine.open_remote_with_options("${directory.path()}/r3", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move r3)
             let s3: RunSummary = r3.flush()?
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
 
             // Assert: marker persisted once, Run 2 performed zero compaction I/O, and Run 3 rewrote to a new pack ID holding only blob_a.
@@ -536,10 +536,10 @@ test "Engine.flush_prunedTwoFramePack_rewritesToNewIdWithoutDownloadingDeadFrame
             store.save_index(index.encode("${directory.path()}/pruned")?.view_of())?
 
             // Act: flush with no unrelated upload, then restore the live output in a fresh reader.
-            let writer: Engine = Engine.open_remote("${directory.path()}/writer", store_at(base_url), true)?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move writer)
             let summary: RunSummary = writer.flush()?
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
 
             // Assert: pack ID changed, only live frame1 was downloaded, dead bytes dropped, and live output restores.
@@ -571,7 +571,7 @@ test "Engine.flush_dirtyLargePackWithEighteenTinyPacks_doesNotStarveDirtyPack" {
             let (dirty_id, _, _): (gha_store.PackId, Digest, u64) = seed_two_frame_pack(store, mut index, std.sys.Random.bytes(9 * 1024 * 1024)?.view_of(), std.sys.Random.bytes(1024 * 1024)?.view_of(), "big", now)?
             let _ = index.prune(now)
             store.save_index(index.encode("${directory.path()}/seeded")?.view_of())?
-            let writer: Engine = Engine.open_remote("${directory.path()}/writer", store_at(base_url), true)?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move writer)
 
             // Act: flush once with no new uploads.
@@ -594,7 +594,7 @@ test "Engine.flush_holeyMixedChunk_rewritesTightlyAndPreservesObservedAndPackage
             let store: gha_store.GhaStore = store_at(base_url)
             defer gha_store.GhaStore.release(move store)
             let now: i64 = unix_now()
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
             let dead: Digest = upload_blob(first, std.sys.Random.bytes(1024 * 1024)?.view_of())?
             let live: Digest = upload_blob(first, std.sys.Random.bytes(64 * 1024)?.view_of())?
@@ -606,7 +606,7 @@ test "Engine.flush_holeyMixedChunk_rewritesTightlyAndPreservesObservedAndPackage
             aged.record_read(live.hash)
             let old_size: u64 = aged.packs.values()[0].size_bytes
             store.save_index(aged.encode("${directory.path()}/aged")?.view_of())?
-            let writer: Engine = Engine.open_remote("${directory.path()}/writer", store_at(base_url), true)?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move writer)
 
             // Act: flush prunes the dead blob and rewrites the holey mixed chunk.
@@ -694,7 +694,7 @@ test "Engine.flush_storeFailsWhileCombining_keepsAllPacks" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let _ = save_packs(base_url, directory.path(), 0, 8)?
-            let last: Engine = Engine.open_remote("${directory.path()}/last", store_at(base_url), true)?
+            let last: Engine = Engine.open_remote_with_options("${directory.path()}/last", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move last)
             save_result(last, 8)?
             fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 100)
@@ -702,7 +702,7 @@ test "Engine.flush_storeFailsWhileCombining_keepsAllPacks" {
             // Act: flush it, and start another run when the store works again.
             let summary: RunSummary = last.flush()?
             fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 0)
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
 
             // Assert: the new result was saved, nothing was lost, and failed compaction recorded no demand bytes.
@@ -725,7 +725,7 @@ test "Engine.flush_damagedPackWhileCombining_dropsOnlyThatPack" {
 
             // Act: add a ninth pack, and start another run.
             let summary: RunSummary = save_packs(base_url, directory.path(), 8, 9)?
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
 
             // Assert: only what the damaged pack held has to be built again.
@@ -743,9 +743,9 @@ test "Engine.flush_combinedPackReservedButNeverUploaded_keepsAllPacks" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let _ = save_packs(base_url, directory.path(), 0, 8)?
-            let first: Engine = Engine.open_remote("${directory.path()}/first", store_at(base_url), true)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move first)
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), true)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
             defer Engine.release(move second)
             save_result(first, 8)?
             save_result(second, 8)?
@@ -756,7 +756,7 @@ test "Engine.flush_combinedPackReservedButNeverUploaded_keepsAllPacks" {
 
             // Act: flush the second run, and start another one.
             let summary: RunSummary = second.flush()?
-            let reader: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move reader)
 
             // Assert: the flush succeeds and still refers to the small packs.

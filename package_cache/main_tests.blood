@@ -66,7 +66,7 @@ test "openEngine_maxRangeGapWithoutStore_fails" {
         // Arrange: options specifying --max-range-gap-kib without --store.
         let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
         defer std.r#test.TempDir.close(move directory) ?? ()
-        let options: StoreOptions = StoreOptions { store: .None, key_prefix: .None, version_salt: .None, writable: false, max_range_gap_kib: .Some(64) }
+        let options: StoreOptions = StoreOptions { store: .None, key_prefix: .None, version_salt: .None, writable: false, max_range_gap_kib: .Some(64), pack_validation: .None }
 
         // Act: try to open the engine.
         let result: Result<Engine, StartError> = try open_engine(directory.path(), options)
@@ -78,6 +78,48 @@ test "openEngine_maxRangeGapWithoutStore_fails" {
                 assert false
             },
             .Err(_) => (),
+        }
+    }
+}
+
+test "parsePackValidation_defaultAndKnownValues_returnsMode" {
+    // Act: parse omitted, eager, and lazy values.
+    let omitted: PackValidation = parse_pack_validation(.None)?
+    let eager: PackValidation = parse_pack_validation(.Some("eager"))?
+    let lazy: PackValidation = parse_pack_validation(.Some("lazy"))?
+
+    // Assert: default is eager and explicit names map to their modes.
+    assert omitted == .Eager
+    assert eager == .Eager
+    assert lazy == .Lazy
+}
+
+test "parsePackValidation_unknownValue_fails" {
+    // Act: parse an unsupported pack validation value.
+    let result: Result<PackValidation, StartError> = try parse_pack_validation(.Some("optimistic"))
+
+    // Assert: parsing fails with an error naming the flag.
+    let .Err(error) = result else { assert false; return }
+    assert error.reason.contains("--pack-validation")
+}
+
+test "openEngine_packValidationWithoutStore_fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: options specifying --pack-validation without --store.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let options: StoreOptions = StoreOptions { store: .None, key_prefix: .None, version_salt: .None, writable: false, max_range_gap_kib: .None, pack_validation: .Some("lazy") }
+
+        // Act: try to open the engine.
+        let result: Result<Engine, StartError> = try open_engine(directory.path(), options)
+
+        // Assert: the option is rejected without --store.
+        match move result {
+            .Ok(engine) => {
+                Engine.release(move engine)
+                assert false
+            },
+            .Err(error) => assert error.reason.contains("--pack-validation"),
         }
     }
 }

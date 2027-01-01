@@ -178,7 +178,7 @@ test "getActionResult_storeUnavailable_failsUnavailable" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
             let request: Vec<u8> = build.bazel.remote.execution.v2.GetActionResultRequest.encode(
@@ -202,7 +202,7 @@ test "findMissingBlobs_storeUnavailable_failsUnavailable" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let second: Engine = Engine.open_remote("${directory.path()}/second", store_at(base_url), false)?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move second)
             fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
             let request: Vec<u8> = build.bazel.remote.execution.v2.FindMissingBlobsRequest.encode(
@@ -247,7 +247,7 @@ test "batchReadBlobs_contiguousChunksInSamePack_coalescesRangeRequest" {
                 ],
             }, Map.new())
             store.save_index(index.encode("${directory.path()}/seed")?.view_of())?
-            let engine: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move engine)
             let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
                 build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(first_digest), to_proto(second_digest)] },
@@ -314,7 +314,7 @@ test "batchReadBlobs_smallGapBetweenChunks_coalescesAndSkipsGapChunks" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let digests: Vec<Digest> = seed_gapped_five_chunk_pack(base_url, directory.path())?
-            let engine: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move engine)
             let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
                 build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(digest) for digest in digests] },
@@ -340,7 +340,7 @@ test "batchReadBlobs_zeroMaxRangeGap_fetchesSeparateRangesAcrossGap" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let digests: Vec<Digest> = seed_gapped_five_chunk_pack(base_url, directory.path())?
-            let engine: Engine = Engine.open_remote_with_max_range_gap("${directory.path()}/reader", store_at(base_url), false, 0)?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions { max_range_gap_bytes: 0 })?
             defer Engine.release(move engine)
             let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
                 build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(digest) for digest in digests] },
@@ -367,7 +367,7 @@ test "batchReadBlobs_wrongSizeWithFailingDigest_returnsNotFoundForWrongSize" {
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
             let forged: Digest = Digest { hash: built.blobs[0].hash.clone(), size: built.blobs[0].size + 1 }
-            let engine: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move engine)
             fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 4)
             let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
@@ -394,7 +394,7 @@ test "batchReadBlobs_duplicateDigest_countsNetworkHitOnce" {
             let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
             defer std.r#test.TempDir.close(move directory) ?? ()
             let built: BuildOutputs = save_build(base_url, directory.path())?
-            let engine: Engine = Engine.open_remote("${directory.path()}/reader", store_at(base_url), false)?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
             defer Engine.release(move engine)
             let target: Digest = built.blobs[0].clone()
             let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
@@ -440,7 +440,7 @@ test "batchReadBlobs_overlappingConcurrentRequests_deduplicatesSharedChunk" {
             let index: Index = Index {}
             index.add_pack(UploadedPack { pack_id, size_bytes: pack_bytes.len(), chunks }, Map.new())
             store.save_index(index.encode("${directory.path()}/seed")?.view_of())?
-            let engine: Engine = Engine.open_remote_with_max_range_gap("${directory.path()}/reader", store_at(base_url), false, 0)?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions { max_range_gap_bytes: 0 })?
             defer Engine.release(move engine)
             let first_req: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
                 build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(digests[0]), to_proto(digests[1])] },

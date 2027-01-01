@@ -75,14 +75,19 @@ async function runGhaSave(binary, keyPrefix, manifestPath) {
 /** Restores the build from GitHub Actions cache on a fresh workspace and verifies checksums and stats. */
 async function runGhaRestore(binary, keyPrefix, manifestPath) {
   const expected = readFileSync(manifestPath, 'utf8');
-  const args = ['--store=gha', '--key-prefix', keyPrefix, '--version-salt', 'e2e'];
-  await withWorkspace(binary, args, async (context) => {
-    const actual = buildAndChecksum(context.projectDir, 'warm');
-    assertEqual(actual, expected, 'restored outputs differ from saved manifest');
-    const summary = await flushAndWait(context);
-    assertMatches(summary, /action results: 3 hits, 0 misses/, 'flush summary');
-    assertMatches(summary, /[1-9][0-9]* range/, 'flush summary');
-  });
+  for (const mode of ['eager', 'lazy']) {
+    const args = ['--store=gha', '--key-prefix', keyPrefix, '--version-salt', 'e2e', `--pack-validation=${mode}`];
+    await withWorkspace(binary, args, async (context) => {
+      const actual = buildAndChecksum(context.projectDir, 'warm');
+      assertEqual(actual, expected, `${mode} restored outputs differ from saved manifest`);
+      const summary = await flushAndWait(context);
+      assertMatches(summary, /action results: 3 hits, 0 misses/, `${mode} flush summary`);
+      assertMatches(summary, /[1-9][0-9]* range/, `${mode} flush summary`);
+      if (mode === 'lazy') {
+        assertMatches(summary, /validation: 0 ms cumulative/, 'lazy flush summary');
+      }
+    });
+  }
 }
 
 async function withWorkspace(binary, serverArgs, action) {

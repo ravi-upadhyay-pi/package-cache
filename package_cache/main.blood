@@ -23,6 +23,8 @@ priv enum Command {
         writable: bool,
         @cli.Command(help: "Maximum gap in KiB bridged when coalescing Range reads (0 = contiguous only, default 512)")
         max_range_gap_kib: Option<u64>,
+        @cli.Command(help: "When to validate remote packs: eager (default, safe for Buck2/Bazel) or lazy (evict on read)")
+        pack_validation: Option<str>,
     },
     @cli.Command(help: "Save new data, print a summary and stop the server")
     Flush {
@@ -35,8 +37,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
         let command: Command = cli.parse<Command>(std.os.args()) catch { usage => return cli.report(move usage) }
         let failure: Option<str> = match command {
-            .Serve { port, work_dir, store, key_prefix, version_salt, writable, max_range_gap_kib } =>
-                serve(port, work_dir, StoreOptions { store, key_prefix, version_salt, writable, max_range_gap_kib }),
+            .Serve { port, work_dir, store, key_prefix, version_salt, writable, max_range_gap_kib, pack_validation } =>
+                serve(port, work_dir, StoreOptions { store, key_prefix, version_salt, writable, max_range_gap_kib, pack_validation }),
             .Flush { port } => flush_server(port),
         }
         let .Some(reason) = failure else { return 0u8 }
@@ -52,6 +54,7 @@ priv struct StoreOptions {
     priv version_salt: Option<str>
     priv writable: bool
     priv max_range_gap_kib: Option<u64>
+    priv pack_validation: Option<str>
 }
 
 /// Why the server could not start.
@@ -90,20 +93,17 @@ priv fn serve(port: u16, work_dir: str, options: StoreOptions) -> Option<str>
 priv fn open_engine(work_dir: str, options: StoreOptions) -> Engine
     needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { StartError } {
     if options.store is .None {
-        if options.key_prefix.is_some() || options.version_salt.is_some() || options.writable || options.max_range_gap_kib.is_some() {
-            fail StartError { reason: "--key-prefix, --version-salt, --writable and --max-range-gap-kib need --store" }
+        if options.key_prefix.is_some() || options.version_salt.is_some() || options.writable || options.max_range_gap_kib.is_some() || options.pack_validation.is_some() {
+            fail StartError { reason: "--key-prefix, --version-salt, --writable, --max-range-gap-kib and --pack-validation need --store" }
         }
         return Engine.open(work_dir) catch { error => fail directory_error(error) }
     }
     let config: gha_store.GhaStoreConfig = read_store_config(options)?
-    let max_range_gap_bytes: Option<u64> = if options.max_range_gap_kib is .Some(kib) { .Some(parse_max_range_gap_bytes(kib)?) } else { .None }
-    try {
-        if max_range_gap_bytes is .Some(bytes) {
-            Engine.open_remote_with_max_range_gap(work_dir, gha_store.GhaStore.new(move config), options.writable, bytes)?
-        } else {
-            Engine.open_remote(work_dir, gha_store.GhaStore.new(move config), options.writable)?
-        }
-    } catch { error => fail directory_error(error) }
+    let max_range_gap_bytes: u64 = if options.max_range_gap_kib is .Some(kib) { parse_max_range_gap_bytes(kib)? } else { DEFAULT_MAX_RANGE_GAP_BYTES }
+    let pack_validation: PackValidation = parse_pack_validation(options.pack_validation)?
+    Engine.open_remote_with_options(work_dir, gha_store.GhaStore.new(move config), options.writable, EngineOptions { max_range_gap_bytes, pack_validation }) catch {
+        error => fail directory_error(error),
+    }
 }
 
 priv fn parse_max_range_gap_bytes(kib: u64) -> u64 fails { StartError } {
@@ -111,6 +111,14 @@ priv fn parse_max_range_gap_bytes(kib: u64) -> u64 fails { StartError } {
         fail StartError { reason: "--max-range-gap-kib is too large" }
     }
     kib * 1024
+}
+
+priv fn parse_pack_validation(value: Option<str>) -> PackValidation fails { StartError } {
+    match value {
+        .None | .Some("eager") => .Eager,
+        .Some("lazy") => .Lazy,
+        .Some(other) => fail StartError { reason: "unknown --pack-validation value '${other}': expected eager or lazy" },
+    }
 }
 
 /// Combines the options with the credentials that GitHub puts into the environment of a job.

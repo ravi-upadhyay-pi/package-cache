@@ -94,7 +94,7 @@ priv fn build(engine: Engine) -> BuildOutputs needs { std.sys.Fs } fails { Uploa
 
 priv fn save_build(base_url: str, directory: str) -> BuildOutputs
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, UploadError, FlushError } {
-    let first: Engine = Engine.open_remote("${directory}/first", store_at(base_url), true)?
+    let first: Engine = Engine.open_remote_with_options("${directory}/first", store_at(base_url), true, EngineOptions {})?
     defer Engine.release(move first)
     let built: BuildOutputs = build(first)?
     let _ = first.flush()?
