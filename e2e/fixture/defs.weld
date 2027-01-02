@@ -1,22 +1,19 @@
 // Rules for the end-to-end test. Their outputs differ on every run, so equal outputs prove a cache hit.
 
-const DEFAULT_NODE_PATH: str = "/usr/local/bin:/usr/bin:/bin"
-
 rule generated(
     is_directory: bool = false,
-    script: File = "generate.mjs",
+    script: File = "generate.py",
     size_bytes: int = 16,
 ) {
-    let node_path = read_root_config("e2e", "node_path", DEFAULT_NODE_PATH)
     let args = if is_directory {
         ["dir", "$(out)"]
     } else {
         ["file", "$(out)", "$size_bytes"]
     }
     return ctx.actions.run(
-        runtime: ["node"],
-        cmd: ["node", script] + args,
-        env: { PATH: node_path },
+        runtime: ["shell"],
+        cmd: ["python3", script] + args,
+        env: { PATH: "/usr/bin:/bin" },
         category: "generate",
         out: "out",
         is_dir: is_directory,

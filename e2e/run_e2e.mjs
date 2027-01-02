@@ -2,7 +2,6 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync,
-  existsSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -18,8 +17,6 @@ import { fileURLToPath } from 'node:url';
 
 const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fixture');
 const TARGETS = ['//:file', '//:directory', '//:large'];
-const DEFAULT_NODE_DIRS = ['/usr/local/bin', '/usr/bin', '/bin'];
-const DEFAULT_NODE_PATH = DEFAULT_NODE_DIRS.join(':');
 const READY_TIMEOUT_MS = 30_000;
 
 await main();
@@ -109,21 +106,7 @@ async function withWorkspace(binary, serverArgs, action) {
 }
 
 function renderLocalConfig(port) {
-  const lines = [`cache(address: "grpc://127.0.0.1:${port}", upload: true, tls: false)`];
-  const nodePath = resolveNodePath();
-  if (nodePath !== DEFAULT_NODE_PATH) {
-    lines.push(`config({e2e: {node_path: "${escapeWeldString(nodePath)}"}})`);
-  }
-  return `${lines.join('\n')}\n`;
-}
-
-function resolveNodePath() {
-  const hasDefaultNode = DEFAULT_NODE_DIRS.some((dir) => existsSync(join(dir, 'node')));
-  return hasDefaultNode ? DEFAULT_NODE_PATH : dirname(process.execPath);
-}
-
-function escapeWeldString(value) {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `cache(address: "grpc://127.0.0.1:${port}", upload: true, tls: false)\n`;
 }
 
 function allocateFreePort() {
