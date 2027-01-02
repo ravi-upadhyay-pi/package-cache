@@ -1,0 +1,767 @@
+/// Tests for dead-space-reclaiming compaction and observed-blob separation, against the fake in `fake_gha_tests.blood`.
+namespace package_cache
+
+priv fn content(number: u64) -> Vec<u8> {
+    std.bytes.of_str("content ${number}")
+}
+
+priv fn action(number: u64) -> Digest {
+    digest_of(std.bytes.of_str("action ${number}").view_of())
+}
+
+priv fn save_result(engine: Engine, number: u64) needs { std.sys.Fs } fails { UploadError } {
+    let blob: Digest = upload_blob(engine, content(number).view_of())?
+    engine.put_action_result(action(number), file_result(weld_output_path("a", "t", "${number}"), blob))
+}
+
+priv fn save_packs(base_url: str, directory: str, start: u64, end: u64) -> RunSummary
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, UploadError, FlushError } {
+    let summary: RunSummary = RunSummary {}
+    for number in start..end {
+        let engine: Engine = Engine.open_remote_with_options("${directory}/run-${number}", store_at(base_url), true, EngineOptions {})?
+        defer Engine.release(move engine)
+        save_result(engine, number)?
+        summary = engine.flush()?
+    }
+    summary
+}
+
+priv fn seed_pack(store: gha_store.GhaStore, mut index: Index, raw: [u8], package_dir: str, action_digest: Digest, now: i64) -> (gha_store.PackId, Digest, u64)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { gha_store.StoreError } {
+    let digest: Digest = digest_of(raw)
+    let compressed: Vec<u8> = compress_chunk(raw)
+    let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(compressed.view_of())) }
+    let _ = store.put_pack(pack_id, compressed.view_of())?
+    let dirs: Map<str, str> = Map.new()
+    dirs.insert(digest.hash.clone(), package_dir.clone())
+    index.add_pack(UploadedPack {
+        pack_id: pack_id.clone(),
+        size_bytes: compressed.len(),
+        chunks: [PackedChunk { offset: 0, length: compressed.len(), uncompressed_len: raw.len(), blobs: [digest.clone()] }],
+    }, dirs)
+    let _ = index.add_action_result(action_digest.hash, file_result(weld_output_path(package_dir, "t", "out"), digest), [digest.hash.clone()], now)
+    (pack_id, digest, compressed.len())
+}
+
+/// Stores two real compressed frames concatenated under the SHA-256 of their bytes.
+priv fn seed_two_frame_pack(store: gha_store.GhaStore, mut index: Index, live_raw: [u8], dead_raw: [u8], package_dir: str, now: i64) -> (gha_store.PackId, Digest, u64)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { gha_store.StoreError } {
+    let live_digest: Digest = digest_of(live_raw)
+    let dead_digest: Digest = digest_of(dead_raw)
+    let frame1: Vec<u8> = compress_chunk(live_raw)
+    let frame2: Vec<u8> = compress_chunk(dead_raw)
+    let pack_bytes: Vec<u8> = frame1.clone()
+    pack_bytes.append_copy(frame2)
+    let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(pack_bytes.view_of())) }
+    let _ = store.put_pack(pack_id, pack_bytes.view_of())?
+    let dirs: Map<str, str> = Map.new()
+    dirs.insert(live_digest.hash.clone(), package_dir.clone())
+    dirs.insert(dead_digest.hash.clone(), package_dir.clone())
+    index.add_pack(UploadedPack {
+        pack_id: pack_id.clone(),
+        size_bytes: pack_bytes.len(),
+        chunks: [
+            PackedChunk { offset: 0, length: frame1.len(), uncompressed_len: live_raw.len(), blobs: [live_digest.clone()] },
+            PackedChunk { offset: frame1.len(), length: frame2.len(), uncompressed_len: dead_raw.len(), blobs: [dead_digest.clone()] },
+        ],
+    }, dirs)
+    let _ = index.add_action_result(action(1).hash, file_result(weld_output_path(package_dir, "t", "live"), live_digest), [live_digest.hash.clone()], now)
+    let _ = index.add_action_result(action(2).hash, file_result(weld_output_path(package_dir, "t", "dead"), dead_digest), [dead_digest.hash.clone()], now - 8 * 86_400)
+    (pack_id, live_digest, frame1.len())
+}
+
+priv fn has_results(engine: Engine, start: u64, end: u64) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { ReadError, std.sys.IoError } {
+    for number in start..end {
+        if engine.get_action_result(action(number))? is .None || read(engine, digest_of(content(number).view_of()))? != content(number) {
+            return false
+        }
+    }
+    true
+}
+
+test "Engine.flush_eightSmallPacks_keepsThem" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: seven runs that each added a clean small pack.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let _ = save_packs(base_url, directory.path(), 0, 7)?
+
+            // Act: add an eighth one.
+            let summary: RunSummary = save_packs(base_url, directory.path(), 7, 8)?
+
+            // Assert: that is not yet too many.
+            assert summary.packs_in_use == 8 && summary.packs_combined == 0
+        })
+    }
+}
+
+test "Engine.flush_nineSmallPacks_combinesThem" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: eight runs that each added a clean small pack.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let _ = save_packs(base_url, directory.path(), 0, 8)?
+
+            // Act: add a ninth one, then read everything in another run.
+            let summary: RunSummary = save_packs(base_url, directory.path(), 8, 9)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+            let complete: bool = has_results(reader, 0, 9)?
+
+            // Assert: all results are in one pack, compaction traffic is separate from demand utilization, and one download is enough.
+            assert summary.packs_in_use == 1 && summary.packs_combined == 9
+            assert summary.compaction_bytes_downloaded > 0 && summary.compaction_bytes_uploaded > 0
+            assert summary.demand_requested_bytes == 0 && summary.demand_unpacked_bytes == 0
+            assert complete
+            assert reader.flush()?.traffic.range_calls == 1
+        })
+    }
+}
+
+test "Engine.flush_combinedPacks_keepsTreesAndLogsButDropsUnneededBlobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a run with a file, a directory, an action with logs, and an orphan blob.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move first)
+            let built: BuildOutputs = build(first)?
+            let stdout: Digest = upload_blob(first, b"stdout")?
+            let stderr: Digest = upload_blob(first, b"stderr")?
+            let unneeded: Digest = upload_blob(first, b"unneeded")?
+            first.put_action_result(digest_of(b"logs"), build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+                stdout_digest: .Some(to_proto(stdout)), stderr_digest: .Some(to_proto(stderr)),
+            }))
+            let _ = first.flush()?
+
+            // Act: add packs until they are combined, and start another run.
+            let summary: RunSummary = save_packs(base_url, directory.path(), 0, 8)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+
+            // Assert: every live blob including tree and logs is still there, and the orphan is gone.
+            assert summary.packs_combined == 9
+            let needed: Vec<Digest> = built.blobs.clone()
+            needed.push(stdout.clone())
+            needed.push(stderr.clone())
+            for digest in needed {
+                assert digest_of(read(reader, digest)?.view_of()) == digest
+            }
+            for act in [built.file_action, built.directory_action, digest_of(b"logs")] {
+                assert reader.get_action_result(act)? is .Some(_)
+            }
+            assert !has_blob(reader, unneeded)
+        })
+    }
+}
+
+test "Engine.flush_actionNeedsLargeAndSmallPack_keepsLargePackIntact" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a large pack plus an action referencing both it and a small pack.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move first)
+            let large: Digest = upload_blob(first, std.sys.Random.bytes(9 * 1024 * 1024)?.view_of())?
+            first.put_action_result(digest_of(b"large"), file_result("out", large))
+            let _ = first.flush()?
+            let large_pack_key: str = pack_keys()[0]
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move second)
+            let small: Digest = upload_blob(second, b"small")?
+            second.put_action_result(digest_of(b"both"), build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+                output_files: [
+                    build.bazel.remote.execution.v2.OutputFile { path: "large", digest: .Some(to_proto(large)) },
+                    build.bazel.remote.execution.v2.OutputFile { path: "small", digest: .Some(to_proto(small)) },
+                ],
+            }))
+            let _ = second.flush()?
+
+            // Act: add packs until the small ones are combined.
+            let summary: RunSummary = save_packs(base_url, directory.path(), 0, 8)?
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let index: Index = saved_index(store, directory.path())?
+
+            // Assert: derived packs for the shared action contain both the untouched large pack and the new combined pack.
+            assert summary.packs_combined == 9 && summary.packs_in_use == 2
+            let action_entry: ActionEntry = index.action_results.get(digest_of(b"both").hash)?
+            let pack_ids: Vec<gha_store.PackId> = index.packs_for_blobs(action_entry.blob_hashes.view_of()) ?? []
+            assert pack_ids.len() == 2
+            assert pack_ids.any({ id => "ci-pack-${id.value}" == large_pack_key })
+        })
+    }
+}
+
+test "Engine.flush_blobsWereRead_groupsObservedByPackageApartFromUnobserved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: eight small packs in packages a and b, reading b before a while adding a ninth pack.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let blobs: Vec<Digest> = []
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let index: Index = Index {}
+            let now: i64 = unix_now()
+            for i in 0..8 {
+                let pkg: str = if i == 0 { "b" } else { "a" }
+                let (_, digest, _): (gha_store.PackId, Digest, u64) = seed_pack(store, mut index, content(i).view_of(), pkg, action(i), now)?
+                blobs.push(digest)
+            }
+            store.save_index(index.encode("${directory.path()}/seed")?.view_of())?
+            let last: Engine = Engine.open_remote_with_options("${directory.path()}/last", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move last)
+            let _ = read(last, blobs[0])?
+            let _ = read(last, blobs[1])?
+            save_result(last, 8)?
+
+            // Act: flush triggers compaction across all nine small packs.
+            let summary: RunSummary = last.flush()?
+
+            // Assert: package a precedes package b in the observed chunk despite reading b first, separate from unobserved package a.
+            let result_index: Index = saved_index(store, directory.path())?
+            let obs_b: BlobEntry = result_index.blobs.get(blobs[0].hash)?
+            let obs_a: BlobEntry = result_index.blobs.get(blobs[1].hash)?
+            let unread_a: BlobEntry = result_index.blobs.get(blobs[2].hash)?
+            assert summary.packs_combined == 9 && summary.packs_in_use == 1
+            assert obs_a.observed && obs_b.observed && !unread_a.observed
+            assert obs_a.chunk_id == obs_b.chunk_id && obs_a.offset_in_chunk < obs_b.offset_in_chunk
+            assert unread_a.chunk_id != obs_a.chunk_id
+        })
+    }
+}
+
+test "Engine.flush_observedOnlyChange_skipsIndexUpload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved build pinned to a future saved_day so midnight cannot affect the test.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let index: Index = saved_index(store, directory.path())?
+            index.saved_day = unix_now() / 86_400 + 1
+            store.save_index(index.encode("${directory.path()}/pinned")?.view_of())?
+            let keys_before: u64 = fake_gha.FakeGha.keys().len()
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move reader)
+            let _ = read(reader, built.blobs[0])?
+
+            // Act: flush after only reading an indexed blob.
+            let summary: RunSummary = reader.flush()?
+
+            // Assert: setting observed alone publishes no index.
+            assert summary.index_bytes_saved == 0
+            assert fake_gha.FakeGha.keys().len() == keys_before
+        })
+    }
+}
+
+test "selectCompactionBatch_randomPacks_respectsBudgetsPriorityAndRotation" {
+    // Arrange: counters proving each branch was exercised.
+    let saw_dirty_rotation: u64 = 0
+    let saw_clean_only: u64 = 0
+    let saw_oversized_skip: u64 = 0
+
+    // Act and assert: verify invariants across random pack spaces with 0 < live <= transfer <= size and dead = size - live.
+    verify.property(name: "compaction_selection", seed: 19, trials: 300) { mut tape =>
+        let spaces: Map<gha_store.PackId, PackSpace> = Map.new()
+        let dirty_ids: Vec<gha_store.PackId> = []
+        let small_count: u64 = 0
+        let force_clean: bool = tape.pick(4) == 0
+        for i in 0..tape.uint_span(if force_clean { 9 } else { 0 }, 24) {
+            let id: gha_store.PackId = gha_store.PackId { value: "p-${i}" }
+            let transfer_bytes: u64 = match tape.pick(5) {
+                0 => if force_clean { tape.uint_span(1, 2 * 1024 * 1024) } else { MAX_COMPACTION_INPUT_BYTES + tape.uint_span(1, 1024) },
+                1 => tape.uint_span(4 * 1024 * 1024, 18 * 1024 * 1024),
+                _ => tape.uint_span(1, 2 * 1024 * 1024),
+            }
+            let est_live_bytes: u64 = if force_clean { transfer_bytes } else { tape.uint_span(1, transfer_bytes) }
+            let size_bytes: u64 = transfer_bytes + (if !force_clean && tape.pick(3) == 0 { tape.uint_span(1, 8 * 1024 * 1024) } else { 0 })
+            let est_dead_bytes: u64 = size_bytes - est_live_bytes
+            let no_gain_live_bytes: Option<u64> = if est_dead_bytes > 0 && tape.pick(4) == 0 { .Some(est_live_bytes) } else { .None }
+            let no_gain_merge_live: Option<u64> = if tape.pick(5) == 0 { .Some(est_live_bytes) } else { .None }
+            if size_bytes < SMALL_PACK_BYTES && transfer_bytes <= MAX_COMPACTION_INPUT_BYTES { small_count += 1 }
+            if est_dead_bytes > 0 && no_gain_live_bytes is .None && transfer_bytes <= MAX_COMPACTION_INPUT_BYTES { dirty_ids.push(id.clone()) }
+            if transfer_bytes > MAX_COMPACTION_INPUT_BYTES { saw_oversized_skip += 1 }
+            spaces.insert(id, PackSpace { size_bytes, transfer_bytes, est_live_bytes, est_dead_bytes, no_gain_live_bytes, no_gain_merge_live })
+        }
+        let cursor: u64 = tape.pick(10)
+        let first: Option<CompactionBatch> = select_compaction_batch(spaces, cursor)
+        if first != select_compaction_batch(spaces, cursor) { return false }
+        if dirty_ids.is_empty() && small_count <= MAX_SMALL_PACKS { return first is .None }
+        let eligible_ids: Vec<gha_store.PackId> = []
+        for id in spaces.keys_view() {
+            if spaces.get_view(id) is .Some(space) {
+                if space.transfer_bytes > 0 && space.transfer_bytes <= MAX_COMPACTION_INPUT_BYTES && (space.size_bytes < SMALL_PACK_BYTES || space.est_dead_bytes > 0) {
+                    eligible_ids.push(id.clone())
+                }
+            }
+        }
+        let has_feasible_fresh_pair: bool = false
+        for i in 0..eligible_ids.len() {
+            for j in (i + 1)..eligible_ids.len() {
+                let .Some(sa) = spaces.get_view(eligible_ids[i]) else { continue }
+                let .Some(sb) = spaces.get_view(eligible_ids[j]) else { continue }
+                if (is_fresh_merge(sa) || is_fresh_merge(sb)) && sa.transfer_bytes <= MAX_COMPACTION_INPUT_BYTES - sb.transfer_bytes {
+                    has_feasible_fresh_pair = true
+                }
+            }
+        }
+        if dirty_ids.is_empty() && !has_feasible_fresh_pair { return first is .None }
+        let .Some(batch) = first else { return false }
+        if batch.pack_ids.is_empty() || batch.pack_ids.len() > MAX_COMPACTION_PACKS { return false }
+        let transfer_sum: u64 = 0
+        let live_sum: u64 = 0
+        let size_sum: u64 = 0
+        let batch_has_fresh: bool = false
+        for id in batch.pack_ids.items_view() {
+            let .Some(space) = spaces.get_view(id) else { return false }
+            if space.transfer_bytes == 0 || space.transfer_bytes > MAX_COMPACTION_INPUT_BYTES { return false }
+            transfer_sum += space.transfer_bytes
+            live_sum += space.est_live_bytes
+            size_sum += space.size_bytes
+            if is_fresh_merge(space) { batch_has_fresh = true }
+        }
+        if transfer_sum > MAX_COMPACTION_INPUT_BYTES || live_sum > MAX_COMPACTION_INPUT_BYTES || size_sum != batch.old_size_bytes { return false }
+        if batch.pack_ids.len() >= 2 && !batch_has_fresh { return false }
+        if dirty_ids.is_empty() {
+            saw_clean_only += 1
+            return batch.pack_ids.len() >= 2 && batch.solo_live_bytes is .None
+        }
+        let covered: Set<gha_store.PackId> = Set.new()
+        for step in 0..dirty_ids.len() {
+            let .Some(rotated) = select_compaction_batch(spaces, step) else { return false }
+            for id in rotated.pack_ids.items_view() {
+                if spaces.get_view(id) is .Some(space) && is_solo_dirty(space) {
+                    let _ = covered.insert(id.clone())
+                }
+            }
+        }
+        if dirty_ids.len() > 1 { saw_dirty_rotation += 1 }
+        covered.len() == dirty_ids.len()
+    }
+
+    assert saw_dirty_rotation > 0 && saw_clean_only > 0 && saw_oversized_skip > 0
+}
+
+test "selectCompactionBatch_noGainMarker_skipsSoloAllowsMergeAndRetriesAfterMoreDeaths" {
+    // Arrange: a 24-unit dirty pack marked no-gain at 20-unit live, a 10-unit dirty pack that cannot fit with it, and a 9-pack clean small backlog.
+    let spaces: Map<gha_store.PackId, PackSpace> = Map.new()
+    let bad: gha_store.PackId = gha_store.PackId { value: "bad" }
+    let good: gha_store.PackId = gha_store.PackId { value: "good" }
+    let small: gha_store.PackId = gha_store.PackId { value: "small" }
+    let mib: u64 = 1024 * 1024
+    let unit: u64 = MAX_COMPACTION_INPUT_BYTES / 32
+    spaces.insert(bad.clone(), PackSpace { size_bytes: 24 * unit, transfer_bytes: 24 * unit, est_live_bytes: 20 * unit, est_dead_bytes: 4 * unit, no_gain_live_bytes: .Some(20 * unit) })
+    spaces.insert(good.clone(), PackSpace { size_bytes: 14 * unit, transfer_bytes: 10 * unit, est_live_bytes: 10 * unit, est_dead_bytes: 4 * unit })
+
+    // Act: select with bad marked solo, then with only bad, then with a 9-pack clean small backlog, then with all merge-marked vs one fresh, with floored 0 live, and with a high-transfer low-live suppressed pack ahead of 9 clean 7 MiB packs.
+    let skipped_bad: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
+    let _ = spaces.remove(good)
+    let solo_suppressed: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
+    for i in 0..9 {
+        spaces.insert(gha_store.PackId { value: "clean-${i}" }, PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 1, est_dead_bytes: 0 })
+    }
+    let clean_backlog: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
+    for i in 0..9 {
+        spaces.insert(gha_store.PackId { value: "clean-${i}" }, PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 1, est_dead_bytes: 0, no_gain_merge_live: .Some(1) })
+    }
+    spaces.insert(bad.clone(), PackSpace { size_bytes: 24 * unit, transfer_bytes: 24 * unit, est_live_bytes: 20 * unit, est_dead_bytes: 4 * unit, no_gain_live_bytes: .Some(20 * unit), no_gain_merge_live: .Some(20 * unit) })
+    let stale_clean_skipped: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
+    spaces.insert(gha_store.PackId { value: "fresh" }, PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 1, est_dead_bytes: 0 })
+    let fresh_reopens_merge: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
+    let floored_zero: Map<gha_store.PackId, PackSpace> = Map.new()
+    floored_zero.insert(bad.clone(), PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 0, est_dead_bytes: 1, no_gain_live_bytes: .Some(0) })
+    let zero_suppressed: Option<CompactionBatch> = select_compaction_batch(floored_zero, 0)
+    let high_transfer_low_live: Map<gha_store.PackId, PackSpace> = Map.new()
+    high_transfer_low_live.insert(bad.clone(), PackSpace { size_bytes: 31 * unit, transfer_bytes: 30 * unit, est_live_bytes: 7 * unit / 2, est_dead_bytes: 55 * unit / 2, no_gain_live_bytes: .Some(7 * unit / 2) })
+    for i in 0..9 {
+        high_transfer_low_live.insert(gha_store.PackId { value: "seven-${i}" }, PackSpace { size_bytes: 7 * mib, transfer_bytes: 7 * mib, est_live_bytes: 7 * mib, est_dead_bytes: 0 })
+    }
+    let clean_progress_past_heavy: Option<CompactionBatch> = select_compaction_batch(high_transfer_low_live, 0)
+    let solo_plus_small: Map<gha_store.PackId, PackSpace> = Map.new()
+    solo_plus_small.insert(bad.clone(), PackSpace { size_bytes: 24 * unit, transfer_bytes: 20 * unit, est_live_bytes: 16 * unit, est_dead_bytes: 8 * unit, no_gain_live_bytes: .Some(20 * unit) })
+    solo_plus_small.insert(small.clone(), PackSpace { size_bytes: 1, transfer_bytes: 1, est_live_bytes: 1, est_dead_bytes: 0 })
+    let retried_after_death: Option<CompactionBatch> = select_compaction_batch(solo_plus_small, 0)
+
+    // Assert: solo marker never blocks good or clean backlog, merge-marked clean backlog skips until a fresh pack arrives, Some(0) suppresses solo, heavy low-live pack cannot block 7 MiB clean pairs, and live drop retries.
+    assert skipped_bad is .Some(b) && b.pack_ids.len() == 1 && b.pack_ids.contains(good)
+    assert solo_suppressed is .None && stale_clean_skipped is .None && zero_suppressed is .None
+    assert clean_backlog is .Some(c) && c.pack_ids.len() == 10 && c.pack_ids.contains(bad)
+    assert fresh_reopens_merge is .Some(f) && f.pack_ids.contains(gha_store.PackId { value: "fresh" })
+    assert clean_progress_past_heavy is .Some(p) && p.pack_ids.len() == 9 && !p.pack_ids.contains(bad)
+    assert retried_after_death is .Some(m) && m.pack_ids.contains(bad) && m.pack_ids.contains(small)
+}
+
+test "selectCompactionBatch_dirtySeeded_prefersLowerLiveOverLowerTransfer" {
+    // Arrange: a dirty seed plus two candidates where only one fits within MAX_COMPACTION_INPUT_BYTES; low_live has higher transfer but lower live bytes.
+    let unit: u64 = MAX_COMPACTION_INPUT_BYTES / 32
+    let spaces: Map<gha_store.PackId, PackSpace> = Map.new()
+    let seed_dirty: gha_store.PackId = gha_store.PackId { value: "seed" }
+    let low_live: gha_store.PackId = gha_store.PackId { value: "low-live" }
+    let low_transfer: gha_store.PackId = gha_store.PackId { value: "low-transfer" }
+    spaces.insert(seed_dirty.clone(), PackSpace { size_bytes: 10 * unit, transfer_bytes: 10 * unit, est_live_bytes: unit, est_dead_bytes: 9 * unit })
+    spaces.insert(low_live.clone(), PackSpace { size_bytes: 20 * unit, transfer_bytes: 20 * unit, est_live_bytes: 4 * unit, est_dead_bytes: 16 * unit })
+    spaces.insert(low_transfer.clone(), PackSpace { size_bytes: 15 * unit, transfer_bytes: 15 * unit, est_live_bytes: 12 * unit, est_dead_bytes: 3 * unit })
+
+    // Act: select starting from seed_dirty.
+    let selected: Option<CompactionBatch> = select_compaction_batch(spaces, 0)
+
+    // Assert: dirty-seeded mode retains ascending live-byte order over transfer_bytes.
+    assert selected is .Some(batch) && batch.pack_ids.contains(seed_dirty) && batch.pack_ids.contains(low_live) && !batch.pack_ids.contains(low_transfer)
+}
+
+test "Engine.flush_multiPackNoGain_doesNotReformAndAllowsSoloRetryAcrossReload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a small two-frame dirty pack and a clean small pack with no_gain_merge_live already recorded from a failed multi-pack attempt.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let now: i64 = unix_now()
+            let index: Index = Index {}
+            let (id_a, _, _): (gha_store.PackId, Digest, u64) = seed_two_frame_pack(store, mut index, std.sys.Random.bytes(512)?.view_of(), std.sys.Random.bytes(512)?.view_of(), "a", now)?
+            let _ = index.prune(now)
+            let (_, _, _): (gha_store.PackId, Digest, u64) = seed_pack(store, mut index, std.sys.Random.bytes(512)?.view_of(), "b", action(9), now)?
+            let id_b: gha_store.PackId = [id.clone() for id in index.packs.keys() if id != id_a][0]
+            let merge_live: Map<gha_store.PackId, u64> = Map.new()
+            let spaces: Map<gha_store.PackId, PackSpace> = index.all_pack_spaces()
+            merge_live.insert(id_a.clone(), spaces.get(id_a)?.est_live_bytes)
+            merge_live.insert(id_b.clone(), spaces.get(id_b)?.est_live_bytes)
+            let _ = index.mark_packs_merge_no_gain(merge_live)
+            store.save_index(index.encode("${directory.path()}/seeded")?.view_of())?
+
+            // Act: flush without new packs; merge marker prevents reforming (id_a, id_b) while allowing id_a solo.
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move writer)
+            let summary: RunSummary = writer.flush()?
+
+            // Assert: id_a still ran solo (never inferred solo no-gain from failed merge) and id_b stayed untouched.
+            let reloaded: Index = saved_index(store, directory.path())?
+            assert summary.packs_combined == 1 && !reloaded.packs.contains(id_a) && reloaded.packs.contains(id_b)
+            assert reloaded.packs.len() == 2
+        })
+    }
+}
+
+test "Engine.flush_noGainSoloPackAcrossRuns_marksOnceSkipsRetryAndReclaimsAfterMoreDeaths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: one valid 201-byte chunk (100 B observed + 100 B unobserved + 1 B dead); splitting observed/unobserved into two frames is larger than the original chunk.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let now: i64 = unix_now()
+            let blob_a: Vec<u8> = std.sys.Random.bytes(100)?
+            let blob_b: Vec<u8> = std.sys.Random.bytes(100)?
+            let blob_d: Vec<u8> = b"x"
+            let raw: Vec<u8> = blob_a.clone()
+            raw.append_copy(blob_b.clone())
+            raw.append_copy(blob_d.clone())
+            let compressed: Vec<u8> = compress_chunk(raw.view_of())
+            let old_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(compressed.view_of())) }
+            let _ = store.put_pack(old_id, compressed.view_of())?
+            let da: Digest = digest_of(blob_a.view_of())
+            let db: Digest = digest_of(blob_b.view_of())
+            let dd: Digest = digest_of(blob_d.view_of())
+            let dirs: Map<str, str> = Map.new()
+            dirs.insert(da.hash.clone(), "pkg")
+            dirs.insert(db.hash.clone(), "pkg")
+            dirs.insert(dd.hash.clone(), "pkg")
+            let index: Index = Index {}
+            index.add_pack(UploadedPack {
+                pack_id: old_id.clone(),
+                size_bytes: compressed.len(),
+                chunks: [PackedChunk { offset: 0, length: compressed.len(), uncompressed_len: raw.len(), blobs: [da.clone(), db.clone(), dd.clone()] }],
+            }, dirs)
+            index.record_read(da.hash)
+            let _ = index.add_action_result(action(1).hash, file_result("a", da), [da.hash.clone()], now)
+            let _ = index.add_action_result(action(2).hash, file_result("b", db), [db.hash.clone()], now)
+            let _ = index.add_action_result(action(3).hash, file_result("d", dd), [dd.hash.clone()], now - 8 * 86_400)
+            let _ = index.prune(now)
+            store.save_index(index.encode("${directory.path()}/seeded")?.view_of())?
+
+            // Act: Run 1 confirms solo no-gain and saves marker; Run 2 has no writes and skips retrying; Run 3 expires blob_b so more bytes die and solo rewrite succeeds.
+            let r1: Engine = Engine.open_remote_with_options("${directory.path()}/r1", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move r1)
+            let s1: RunSummary = r1.flush()?
+            let r2: Engine = Engine.open_remote_with_options("${directory.path()}/r2", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move r2)
+            let s2: RunSummary = r2.flush()?
+            let aged: Index = saved_index(store, directory.path())?
+            aged.refresh_action(action(2).hash, now - 8 * 86_400)
+            store.save_index(aged.encode("${directory.path()}/aged")?.view_of())?
+            let r3: Engine = Engine.open_remote_with_options("${directory.path()}/r3", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move r3)
+            let s3: RunSummary = r3.flush()?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+
+            // Assert: marker persisted once, Run 2 performed zero compaction I/O, and Run 3 rewrote to a new pack ID holding only blob_a.
+            let final_index: Index = saved_index(store, directory.path())?
+            let new_id: gha_store.PackId = final_index.packs.keys()[0]
+            assert s1.packs_combined == 0 && s1.index_bytes_saved > 0
+            assert s1.compaction_bytes_downloaded == compressed.len() && s1.compaction_bytes_uploaded == 0
+            assert s2.packs_combined == 0 && s2.compaction_bytes_downloaded == 0 && s2.index_bytes_saved == 0
+            assert s3.packs_combined == 1 && new_id != old_id
+            assert read(reader, da)? == blob_a
+        })
+    }
+}
+
+test "Engine.flush_prunedTwoFramePack_rewritesToNewIdWithoutDownloadingDeadFrame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: two real compressed frames stored under sha256(frame1 || frame2), already pruned so only frame1 is live.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let now: i64 = unix_now()
+            let live_raw: Vec<u8> = std.sys.Random.bytes(512)?
+            let dead_raw: Vec<u8> = std.sys.Random.bytes(512)?
+            let index: Index = Index {}
+            let (old_id, live_digest, live_len): (gha_store.PackId, Digest, u64) = seed_two_frame_pack(store, mut index, live_raw.view_of(), dead_raw.view_of(), "pkg/live", now)?
+            let _ = index.prune(now)
+            store.save_index(index.encode("${directory.path()}/pruned")?.view_of())?
+
+            // Act: flush with no unrelated upload, then restore the live output in a fresh reader.
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move writer)
+            let summary: RunSummary = writer.flush()?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+
+            // Assert: pack ID changed, only live frame1 was downloaded, dead bytes dropped, and live output restores.
+            let reloaded: Index = saved_index(store, directory.path())?
+            let new_id: gha_store.PackId = reloaded.packs.keys()[0]
+            let space: PackSpace = reloaded.all_pack_spaces().get(new_id)?
+            assert summary.packs_combined == 1 && summary.packs_in_use == 1 && new_id != old_id
+            assert summary.compaction_bytes_downloaded == live_len
+            assert space.size_bytes == live_len && space.est_dead_bytes == 0
+            assert reloaded.blobs.get(live_digest.hash)?.package_dir == "pkg/live"
+            assert read(reader, live_digest)? == live_raw
+        })
+    }
+}
+
+test "Engine.flush_dirtyLargePackWithEighteenTinyPacks_doesNotStarveDirtyPack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: 18 tiny clean packs alongside one real 10 MiB two-frame pack (9 MiB live + 1 MiB dead frame).
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let now: i64 = unix_now()
+            let index: Index = Index {}
+            for i in 10..28 {
+                let _ = seed_pack(store, mut index, content(i).view_of(), "a", action(i), now)?
+            }
+            let (dirty_id, _, _): (gha_store.PackId, Digest, u64) = seed_two_frame_pack(store, mut index, std.sys.Random.bytes(9 * 1024 * 1024)?.view_of(), std.sys.Random.bytes(1024 * 1024)?.view_of(), "big", now)?
+            let _ = index.prune(now)
+            store.save_index(index.encode("${directory.path()}/seeded")?.view_of())?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move writer)
+
+            // Act: flush once with no new uploads.
+            let summary: RunSummary = writer.flush()?
+
+            // Assert: the dirty pack was seeded and compacted immediately instead of being starved by the 18 tiny packs.
+            let reloaded: Index = saved_index(store, directory.path())?
+            assert summary.packs_combined == 16 && !reloaded.packs.contains(dirty_id)
+            assert reloaded.all_pack_spaces().values().all({ space => space.est_dead_bytes == 0 })
+        })
+    }
+}
+
+test "Engine.flush_holeyMixedChunk_rewritesTightlyAndPreservesObservedAndPackage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: one chunk containing a dead 1 MiB blob and a live observed 64 KiB blob.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let now: i64 = unix_now()
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move first)
+            let dead: Digest = upload_blob(first, std.sys.Random.bytes(1024 * 1024)?.view_of())?
+            let live: Digest = upload_blob(first, std.sys.Random.bytes(64 * 1024)?.view_of())?
+            first.put_action_result(action(1), file_result(weld_output_path("pkg/dead", "t", "d"), dead))
+            first.put_action_result(action(2), file_result(weld_output_path("pkg/keep", "t", "k"), live))
+            let _ = first.flush()?
+            let aged: Index = saved_index(store, directory.path())?
+            aged.refresh_action(action(1).hash, now - 8 * 86_400)
+            aged.record_read(live.hash)
+            let old_size: u64 = aged.packs.values()[0].size_bytes
+            store.save_index(aged.encode("${directory.path()}/aged")?.view_of())?
+            let writer: Engine = Engine.open_remote_with_options("${directory.path()}/writer", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move writer)
+
+            // Act: flush prunes the dead blob and rewrites the holey mixed chunk.
+            let summary: RunSummary = writer.flush()?
+
+            // Assert: pack shrank, hole disappeared, and observed + package_dir survived.
+            let reloaded: Index = saved_index(store, directory.path())?
+            let space: PackSpace = reloaded.all_pack_spaces().get(reloaded.packs.keys()[0])?
+            let live_entry: BlobEntry = reloaded.blobs.get(live.hash)?
+            assert summary.packs_combined == 1 && space.size_bytes < old_size && space.est_dead_bytes == 0
+            assert live_entry.observed && live_entry.package_dir == "${REPO_HASH}/pkg/keep"
+            assert reloaded.chunks.get(live_entry.chunk_id)?.uncompressed_len == live.size
+        })
+    }
+}
+
+test "Engine.flush_zeroTreeReadsDuringCompaction_ignoresExternalBrokenTree" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: eight small packs plus an action linking a small file and a deleted Tree in an untouched large pack.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let now: i64 = unix_now()
+            let index: Index = Index {}
+            let file_hashes: Vec<str> = []
+            for i in 0..8 {
+                let (_, digest, _): (gha_store.PackId, Digest, u64) = seed_pack(store, mut index, content(i).view_of(), "a", action(i), now)?
+                file_hashes.push(digest.hash)
+            }
+            let tree_digest: Digest = Digest { hash: std.enc.hex_32(std.crypto.sha256("missing-tree-hash")), size: 9 * 1024 * 1024 }
+            let ext_pack: gha_store.PackId = gha_store.PackId { value: "deleted-external-tree-pack" }
+            index.packs.insert(ext_pack.clone(), PackEntry { size_bytes: tree_digest.size })
+            index.chunks.insert(ChunkId { value: 99 }, ChunkEntry {
+                pack_id: ext_pack.clone(), offset: 0, length: tree_digest.size, uncompressed_len: tree_digest.size, blob_hashes: [tree_digest.hash.clone()],
+            })
+            index.blobs.insert(tree_digest.hash.clone(), BlobEntry { chunk_id: ChunkId { value: 99 }, offset_in_chunk: 0, length: tree_digest.size, package_dir: "tree" })
+            let _ = index.add_action_result(digest_of(b"ext-tree-action").hash, directory_result("out", tree_digest), [tree_digest.hash, file_hashes[0].clone()], now)
+            store.save_index(index.encode("${directory.path()}/ext")?.view_of())?
+
+            // Act: add a ninth small pack; compaction runs with zero Tree reads.
+            let summary: RunSummary = save_packs(base_url, directory.path(), 8, 9)?
+
+            // Assert: all nine small packs combined cleanly, external Tree pack was untouched and never evicted, and only the 8 small packs were fetched.
+            let reloaded: Index = saved_index(store, directory.path())?
+            assert summary.packs_combined == 9 && summary.packs_in_use == 2 && summary.packs_evicted == 0
+            assert reloaded.packs.contains(ext_pack)
+            assert summary.traffic.range_calls == 8 && summary.traffic.metadata_calls == 15
+        })
+    }
+}
+
+test "Engine.planCompactionPacks_zeroBenefit_skipsBeforeUpload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        // Arrange: two incompressible blobs each over half of PACK_SIZE_THRESHOLD that still require two packs and gain zero bytes.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let blob_size: u64 = PACK_SIZE_THRESHOLD / 2 + 1024 * 1024
+        let a: Digest = upload_blob(engine, std.sys.Random.bytes(blob_size)?.view_of())?
+        let b: Digest = upload_blob(engine, std.sys.Random.bytes(blob_size)?.view_of())?
+        let two_planned: Vec<PlannedBlob> = [
+            PlannedBlob { digest: a.clone(), origin: BlobOrigin { package_dir: "a", action_id: 1 } },
+            PlannedBlob { digest: b, origin: BlobOrigin { package_dir: "b", action_id: 2 } },
+        ]
+        let one_planned: Vec<PlannedBlob> = [PlannedBlob { digest: a, origin: BlobOrigin { package_dir: "a", action_id: 1 } }]
+
+        // Act: plan compaction when neither pack count nor byte size improves, and when 1 pack would split into 2.
+        let empty_memory: Map<str, Vec<u8>> = Map.new()
+        let two_outcome: Option<Vec<PackDraft>> = plan_compaction_packs_from(engine, two_planned.view_of(), mut empty_memory, 2, 100)?
+        let split_outcome: Option<Vec<PackDraft>> = plan_compaction_packs_from(engine, two_planned.view_of(), mut empty_memory, 1, 200_000_000)?
+        let one_outcome: Option<Vec<PackDraft>> = plan_compaction_packs_from(engine, one_planned.view_of(), mut empty_memory, 1, 100)?
+
+        // Assert: all three are skipped before upload without error.
+        assert two_outcome is .None && split_outcome is .None && one_outcome is .None
+    }
+}
+
+test "Engine.flush_storeFailsWhileCombining_keepsAllPacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: eight saved packs, and a run whose store refuses all reads from now on.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let _ = save_packs(base_url, directory.path(), 0, 8)?
+            let last: Engine = Engine.open_remote_with_options("${directory.path()}/last", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move last)
+            save_result(last, 8)?
+            fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 100)
+
+            // Act: flush it, and start another run when the store works again.
+            let summary: RunSummary = last.flush()?
+            fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 0)
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+
+            // Assert: the new result was saved, nothing was lost, and failed compaction recorded no demand bytes.
+            assert summary.packs_combined == 0 && summary.packs_in_use == 9
+            assert summary.compaction_bytes_downloaded == 0 && summary.compaction_bytes_uploaded == 0
+            assert has_results(reader, 0, 9)?
+        })
+    }
+}
+
+test "Engine.flush_damagedPackWhileCombining_dropsOnlyThatPack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: eight saved packs, of which the first was overwritten with garbage.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let uploaded: u64 = save_packs(base_url, directory.path(), 0, 1)?.traffic.bytes_uploaded
+            let _ = save_packs(base_url, directory.path(), 1, 8)?
+            let _ = fake_gha.FakeGha.write_blob("0", "", true, Vec.filled(uploaded, 7u8).view_of())
+
+            // Act: add a ninth pack, and start another run.
+            let summary: RunSummary = save_packs(base_url, directory.path(), 8, 9)?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+
+            // Assert: only what the damaged pack held has to be built again.
+            assert summary.packs_combined == 0 && summary.packs_in_use == 8
+            assert reader.get_action_result(action(0))? is .None
+            assert has_results(reader, 1, 9)?
+        })
+    }
+}
+
+test "Engine.flush_combinedPackReservedButNeverUploaded_keepsAllPacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: two runs with the same ninth pack, of which the first has combined all packs, but its upload got lost.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let _ = save_packs(base_url, directory.path(), 0, 8)?
+            let first: Engine = Engine.open_remote_with_options("${directory.path()}/first", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move first)
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), true, EngineOptions {})?
+            defer Engine.release(move second)
+            save_result(first, 8)?
+            save_result(second, 8)?
+            assert first.flush()?.packs_combined == 9
+            let combined_key: str = pack_keys()[9]
+            fake_gha.FakeGha.delete_entry(combined_key)
+            fake_gha.FakeGha.reserve_entry(combined_key, std.enc.hex_32(std.crypto.sha256("package-cache-v1|salt")))
+
+            // Act: flush the second run, and start another one.
+            let summary: RunSummary = second.flush()?
+            let reader: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move reader)
+
+            // Assert: the flush succeeds and still refers to the small packs.
+            assert summary.packs_combined == 0 && summary.packs_in_use == 9
+            assert has_results(reader, 0, 9)?
+        })
+    }
+}

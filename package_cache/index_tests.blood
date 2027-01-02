@@ -1,0 +1,759 @@
+/// Tests for the index of action results, packs, chunks and blobs.
+namespace package_cache
+
+priv const DAY: i64 = 86_400
+
+priv fn pack_id(value: str) -> gha_store.PackId {
+    gha_store.PackId { value: value.clone() }
+}
+
+priv fn hex_hash(label: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(label))
+}
+
+priv fn pack_set(values: [str]) -> Set<gha_store.PackId> {
+    let ids: Set<gha_store.PackId> = Set.new()
+    for value in values {
+        let _ = ids.insert(pack_id(value))
+    }
+    ids
+}
+
+priv fn uploaded_pack(name: str, blobs: [str]) -> UploadedPack {
+    let digests: Vec<Digest> = [Digest { hash: blob.clone(), size: 10 } for blob in blobs]
+    let draft: PackDraft = PackDraft {}
+    draft.append(b"compressed", digests)
+    UploadedPack { pack_id: pack_id(name), size_bytes: draft.bytes.len(), chunks: draft.chunks }
+}
+
+/// Adds a pack `name` with one chunk that holds a blob `name` of ten bytes.
+priv fn add_pack(mut index: Index, name: str) {
+    let dirs: Map<str, str> = Map.new()
+    dirs.insert(name.clone(), "pkg/${name}")
+    index.add_pack(uploaded_pack(name, [name.clone()]), dirs)
+}
+
+/// What an [[Index]] should contain, without chunks and with every relation computed from scratch.
+priv struct IndexModel {
+    priv packs: Map<str, Vec<Digest>> = Map.new()
+    priv actions: Map<str, ModelAction> = Map.new()
+    priv observed: Set<str> = Set.new()
+    priv package_dirs: Map<str, str> = Map.new()
+    priv now_unix: i64 = 86_400_000
+    /// Number of blobs, packs and actions created so far, to name the next one.
+    priv created: u64 = 0
+}
+
+priv struct ModelAction {
+    priv blobs: Vec<Digest>
+    priv last_used_unix: i64
+}
+
+/// How often the random steps did something worth testing.
+priv struct Coverage {
+    priv actions_added: u64 = 0
+    priv actions_evicted: u64 = 0
+    priv blobs_read: u64 = 0
+    priv packs_replaced: u64 = 0
+    priv pack_ids_reused: u64 = 0
+    priv blobs_pruned: u64 = 0
+    priv holes_created: u64 = 0
+    priv reloads: u64 = 0
+}
+
+priv fn IndexModel.next_name(mut model: IndexModel, prefix: str) -> str {
+    model.created += 1
+    "${prefix}-${model.created}"
+}
+
+/// Returns the names of the packs that hold `blobs`, sorted.
+priv fn IndexModel.packs_with(model: IndexModel, blobs: [Digest]) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in model.packs.keys() {
+        if model.packs.lookup(name) is .Some(pack_blobs) && pack_blobs.any({ blob => blobs.any({ wanted => wanted == blob }) }) {
+            names.push(name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Drops packs and all actions that need them.
+priv fn IndexModel.drop_packs(mut model: IndexModel, dropped: [str]) {
+    for name in model.actions.keys() {
+        if model.actions.lookup(name) is .Some(action) && model.packs_with(action.blobs.view_of()).any({ needed => dropped.any({ pack => pack == needed }) }) {
+            let _ = model.actions.remove(name)
+        }
+    }
+    for name in dropped {
+        let _ = model.packs.remove(name)
+    }
+}
+
+priv fn IndexModel.touch(mut model: IndexModel, action_name: str) {
+    let .Some(action) = model.actions.lookup(action_name) else { return }
+    model.actions.insert(action_name.clone(), ModelAction { blobs: action.blobs, last_used_unix: model.now_unix })
+}
+
+priv fn IndexModel.blobs(model: IndexModel) -> Vec<Digest> {
+    let blobs: Vec<Digest> = []
+    for pack_blobs in model.packs.values() {
+        blobs.append_cloned(pack_blobs)
+    }
+    blobs
+}
+
+/// Applies one random step to an index and its model.
+priv fn take_step(mut index: Index, mut model: IndexModel, mut coverage: Coverage, mut tape: std.Tape) {
+    match tape.pick(8) {
+        0 => add_random_pack(mut index, mut model, mut tape),
+        1 => add_random_action(mut index, mut model, mut coverage, mut tape),
+        2 => {
+            let names: Vec<str> = model.actions.keys()
+            if names.is_empty() { return }
+            let name: str = names[tape.pick(names.len())]
+            index.refresh_action(name, model.now_unix)
+            model.touch(name)
+        },
+        3 => model.now_unix += tape.uint_span(1, 5).to_i64() * DAY,
+        4 => {
+            let names: Vec<str> = model.packs.keys()
+            if names.is_empty() { return }
+            let name: str = names[tape.pick(names.len())]
+            let actions_before: u64 = model.actions.len()
+            index.evict_packs(pack_set([name.clone()]))
+            model.drop_packs([name.clone()])
+            coverage.actions_evicted += actions_before - model.actions.len()
+        },
+        5 => {
+            let stored: Vec<Digest> = model.blobs()
+            if stored.is_empty() { return }
+            let hash: str = stored[tape.pick(stored.len())].hash.clone()
+            index.record_read(hash)
+            let _ = model.observed.insert(hash)
+            coverage.blobs_read += 1
+        },
+        6 => replace_random_pack(mut index, mut model, mut coverage, mut tape),
+        _ => {
+            let blobs_before: u64 = model.blobs().len()
+            let _ = index.prune(model.now_unix)
+            for name in model.actions.keys() {
+                if model.actions.lookup(name) is .Some(action) && model.now_unix - action.last_used_unix > 7 * DAY { let _ = model.actions.remove(name) }
+            }
+            let live_blobs: Set<str> = Set.new()
+            for name in model.actions.keys() {
+                if model.actions.lookup(name) is .Some(action) {
+                    for blob in action.blobs {
+                        let _ = live_blobs.insert(blob.hash.clone())
+                    }
+                }
+            }
+            for name in model.packs.keys() {
+                let pack_blobs: Vec<Digest> = model.packs.lookup(name) ?? continue
+                let kept: Vec<Digest> = [blob.clone() for blob in pack_blobs if live_blobs.contains(blob.hash)]
+                if kept.is_empty() {
+                    let _ = model.packs.remove(name)
+                } else {
+                    model.packs.insert(name.clone(), kept)
+                }
+            }
+            for hash in model.observed.items() {
+                if !live_blobs.contains(hash) {
+                    let _ = model.observed.remove(hash)
+                }
+            }
+            for hash in model.package_dirs.keys() {
+                if !live_blobs.contains(hash) {
+                    let _ = model.package_dirs.remove(hash)
+                }
+            }
+            coverage.blobs_pruned += blobs_before - model.blobs().len()
+            for space in index.all_pack_spaces().values() {
+                if space.est_dead_bytes > 0 { coverage.holes_created += 1 }
+            }
+        },
+    }
+}
+
+priv fn replace_random_pack(mut index: Index, mut model: IndexModel, mut coverage: Coverage, mut tape: std.Tape) {
+    let names: Vec<str> = model.packs.keys()
+    if names.is_empty() { return }
+    let old_names: Vec<str> = [names[tape.pick(names.len())].clone()]
+    if names.len() > 1 && tape.pick(2) == 0 {
+        let other: str = names[tape.pick(names.len())].clone()
+        if other != old_names[0] { old_names.push(other) }
+    }
+    let live: Set<str> = Set.new()
+    for action in model.actions.values() {
+        for blob in action.blobs {
+            let _ = live.insert(blob.hash.clone())
+        }
+    }
+    let kept: Vec<Digest> = []
+    for name in old_names {
+        for blob in model.packs.lookup(name) ?? [] {
+            if live.contains(blob.hash) { kept.push(blob.clone()) }
+        }
+    }
+    if kept.is_empty() { return }
+    let reuse_id: bool = tape.pick(2) == 0
+    let new_name: str = if reuse_id { old_names[0].clone() } else { model.next_name("pack") }
+    let draft: PackDraft = PackDraft {}
+    draft.append(b"repacked", kept.clone())
+    index.replace_packs(pack_set(old_names.view_of()), [UploadedPack { pack_id: pack_id(new_name), size_bytes: draft.bytes.len(), chunks: draft.chunks }])
+    for name in old_names {
+        let _ = model.packs.remove(name)
+    }
+    model.packs.insert(new_name, kept)
+    coverage.packs_replaced += 1
+    if reuse_id { coverage.pack_ids_reused += 1 }
+}
+
+priv fn add_random_pack(mut index: Index, mut model: IndexModel, mut tape: std.Tape) {
+    let draft: PackDraft = PackDraft {}
+    let blobs: Vec<Digest> = []
+    let dirs: Map<str, str> = Map.new()
+    for _ in 0..tape.uint_span(1, 2) {
+        let chunk: Vec<Digest> = []
+        for _ in 0..tape.uint_span(1, 3) {
+            let hash: str = hex_hash(model.next_name("blob"))
+            let dir: str = "pkg-${tape.pick(3)}"
+            dirs.insert(hash.clone(), dir.clone())
+            model.package_dirs.insert(hash.clone(), dir)
+            chunk.push(Digest { hash, size: tape.uint_span(1, 100) })
+        }
+        blobs.append_cloned(chunk)
+        draft.append(b"compressed", move chunk)
+    }
+    let name: str = model.next_name("pack")
+    index.add_pack(UploadedPack { pack_id: pack_id(name), size_bytes: draft.bytes.len(), chunks: draft.chunks }, dirs)
+    model.packs.insert(name, blobs)
+}
+
+priv fn add_random_action(mut index: Index, mut model: IndexModel, mut coverage: Coverage, mut tape: std.Tape) {
+    let stored: Vec<Digest> = model.blobs()
+    if stored.is_empty() { return }
+    let blobs: Vec<Digest> = [stored[tape.pick(stored.len())].clone() for _ in 0..tape.uint_span(1, 3)]
+    let name: str = hex_hash(model.next_name("action"))
+    let .Some(blob_hashes) = index.resolve_action_blobs(blobs.view_of()) else { return }
+    let _ = index.add_action_result(name, std.bytes.of_str(name), blob_hashes, model.now_unix)
+    model.actions.insert(name.clone(), ModelAction { blobs, last_used_unix: model.now_unix })
+    coverage.actions_added += 1
+}
+
+/// Whether the index is consistent in itself and contains exactly what the model says.
+priv fn matches_model(index: Index, model: IndexModel) -> bool {
+    has_valid_chunks(index) && has_model_packs(index, model) && has_model_actions(index, model)
+}
+
+/// Whether every chunk belongs to a pack, its blobs are sorted and non-overlapping inside it (holes allowed), and every blob belongs to a chunk.
+priv fn has_valid_chunks(index: Index) -> bool {
+    let blob_count: u64 = 0
+    for chunk_id in index.chunks.keys() {
+        let .Some(chunk) = index.chunks.lookup(chunk_id) else { return false }
+        let .Some(pack) = index.packs.get_view(chunk.pack_id) else { return false }
+        if chunk.offset > pack.size_bytes || chunk.length > pack.size_bytes - chunk.offset { return false }
+        let end: u64 = 0
+        for hash in chunk.blob_hashes {
+            let .Some(entry) = index.blobs.lookup(hash) else { return false }
+            if entry.chunk_id != chunk_id || entry.offset_in_chunk < end || entry.offset_in_chunk > chunk.uncompressed_len || entry.length > chunk.uncompressed_len - entry.offset_in_chunk {
+                return false
+            }
+            end = entry.offset_in_chunk + entry.length
+            blob_count += 1
+        }
+    }
+    blob_count == index.blobs.len()
+}
+
+priv fn has_model_packs(index: Index, model: IndexModel) -> bool {
+    let spaces: Map<gha_store.PackId, PackSpace> = index.all_pack_spaces()
+    for name in model.packs.keys() {
+        let .Some(expected) = model.packs.lookup(name) else { return false }
+        let .Some(space) = spaces.get_view(pack_id(name)) else { return false }
+        if space.transfer_bytes > space.size_bytes || space.est_live_bytes + space.est_dead_bytes != space.size_bytes { return false }
+        for blob in expected {
+            if index.packs_for_blobs([blob.hash.clone()]) != .Some([pack_id(name)]) { return false }
+            let .Some(entry) = index.blobs.get_view(blob.hash) else { return false }
+            if entry.observed != model.observed.contains(blob.hash) { return false }
+            let .Some(dir) = model.package_dirs.get_view(blob.hash) else { return false }
+            if entry.package_dir != dir { return false }
+        }
+    }
+    index.packs.len() == model.packs.len() && index.blobs.len() == model.blobs().len()
+}
+
+priv fn has_model_actions(index: Index, model: IndexModel) -> bool {
+    for name in model.actions.keys() {
+        let .Some(expected) = model.actions.lookup(name) else { return false }
+        let .Some(action) = index.action_results.lookup(name) else { return false }
+        let expected_hashes: Vec<str> = normalize_hashes([blob.hash.clone() for blob in expected.blobs])
+        if action.data != std.bytes.of_str(name) || action.last_used_unix != expected.last_used_unix || action.blob_hashes != expected_hashes {
+            return false
+        }
+        if index.packs_for_blobs(action.blob_hashes.view_of()) is .None { return false }
+    }
+    index.action_results.len() == model.actions.len()
+}
+
+test "Index.decode_encodedIndex_returnsEqualIndex" {
+    provide { std.sys.Host } {
+        // Arrange: an index with two packs, chunks of several blobs, package hints, and binary data.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let index: Index = Index {}
+        let hash_a: str = hex_hash("a")
+        let hash_b: str = hex_hash("b")
+        let hash_c: str = hex_hash("c")
+        let hash_p2: str = hex_hash("p2")
+        let action_hash: str = hex_hash("action")
+        let empty_action_hash: str = hex_hash("no outputs")
+        let draft: PackDraft = PackDraft {}
+        draft.append(b"first", [Digest { hash: hash_a.clone(), size: 10 }, Digest { hash: hash_b.clone(), size: 20 }])
+        draft.append(b"second", [Digest { hash: hash_c.clone(), size: 5_000_000_000 }])
+        let dirs: Map<str, str> = Map.new()
+        dirs.insert(hash_a.clone(), "pkg/one")
+        dirs.insert(hash_b.clone(), "pkg/two")
+        dirs.insert(hash_c.clone(), "pkg/big")
+        index.add_pack(UploadedPack { pack_id: pack_id("p1"), size_bytes: draft.bytes.len(), chunks: draft.chunks }, dirs)
+        add_pack(mut index, hash_p2)
+        let _ = index.add_action_result(action_hash, b"\x00\xff\x00", [hash_p2.clone(), hash_a.clone(), hash_a.clone(), hash_c.clone()], 300)
+        let _ = index.add_action_result(empty_action_hash, b"x", [], 300)
+
+        // Act: encode and decode it.
+        let path: str = "${directory.path()}/index.sqlite"
+        let encoded: Vec<u8> = index.encode(path)?
+        let decoded: Index = Index.decode(encoded.view_of(), path)?
+
+        // Assert: nothing changed, package hints persisted, and no file is left.
+        let expected_hashes: Vec<str> = [hash_a.clone(), hash_c.clone(), hash_p2]
+        expected_hashes.sort()
+        assert decoded == index
+        assert decoded.blobs.get(hash_a)?.package_dir == "pkg/one"
+        assert decoded.blobs.get(hash_c)?.package_dir == "pkg/big"
+        assert decoded.action_results.get(action_hash)?.blob_hashes == expected_hashes
+        assert std.sys.Fs.list(directory.path())?.is_empty()
+    }
+}
+
+test "Index.decode_damagedBytes_failsAndLeavesNoFile" {
+    provide { std.sys.Host } {
+        // Arrange: bytes that are not zstd, and zstd that is not SQLite.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let path: str = "${directory.path()}/index.sqlite"
+        let not_sqlite: Vec<u8> = std.compress.zstd.compress(b"not a database")
+
+        // Act and assert: both are reported.
+        assert (try Index.decode(b"not zstd", path)) is .Err(.Database { .. })
+        assert (try Index.decode(not_sqlite.view_of(), path)) is .Err(.Database { .. })
+        assert std.sys.Fs.list(directory.path())?.is_empty()
+    }
+}
+
+test "Index.encode_actionResultWithUnknownBlob_fails" {
+    provide { std.sys.Host } {
+        // Arrange: an index whose action references a blob missing from cas.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let path: str = "${directory.path()}/index.sqlite"
+        let index: Index = Index {}
+        let _ = index.add_action_result(hex_hash("action"), b"x", [hex_hash("gone")], 1)
+
+        // Act: encode it.
+        let encoded: Result<Vec<u8>, IndexError> = try index.encode(path)
+
+        // Assert: encoding fails rather than dropping the missing reference.
+        assert encoded is .Err(.Database { .. })
+    }
+}
+
+priv fn mutate_sqlite(path: str, sql: str) -> Vec<u8> needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
+    let failed: Option<bsqlite.Error> = (try { let _ = db.exec(sql)?; () }).err()
+    bsqlite.Database.close(move db)
+    if failed is .Some(err) {
+        fail err
+    }
+    std.compress.zstd.compress(std.sys.Fs.read(path)?.view_of())
+}
+
+test "Index.decode_unknownActionBlobForeignKeys_fails" {
+    provide { std.sys.Host } {
+        // Arrange: a valid encoded index mutated via SQLite to insert unknown action_id and blob_id edges.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let index: Index = Index {}
+        let hash_a: str = hex_hash("a")
+        add_pack(mut index, hash_a)
+        let _ = index.add_action_result(hex_hash("act"), b"x", [hash_a], 1)
+        let src_path: str = "${directory.path()}/src.sqlite"
+        let dst_path: str = "${directory.path()}/dst.sqlite"
+        let base_db: Vec<u8> = std.compress.zstd.decompress(index.encode(src_path)?.view_of(), 1024 * 1024)?
+        std.sys.Fs.write(src_path, base_db.clone())?
+        let bad_action: Vec<u8> = mutate_sqlite(src_path, "INSERT INTO action_blobs VALUES (999, 1)")?
+        std.sys.Fs.write(src_path, base_db)?
+        let bad_blob: Vec<u8> = mutate_sqlite(src_path, "INSERT INTO action_blobs VALUES (1, 999)")?
+
+        // Act and assert: decoding rejects both dangling edges.
+        assert (try Index.decode(bad_action.view_of(), dst_path)) is .Err(.Database { .. })
+        assert (try Index.decode(bad_blob.view_of(), dst_path)) is .Err(.Database { .. })
+    }
+}
+
+test "Index.decode_overlappingBlobsInChunk_fails" {
+    provide { std.sys.Host } {
+        // Arrange: an index with two overlapping blobs in one chunk.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let path: str = "${directory.path()}/index.sqlite"
+        let index: Index = Index {}
+        let hash_a: str = hex_hash("a")
+        let hash_b: str = hex_hash("b")
+        let draft: PackDraft = PackDraft {}
+        draft.append(b"compressed", [Digest { hash: hash_a, size: 10 }, Digest { hash: hash_b.clone(), size: 10 }])
+        index.add_pack(UploadedPack { pack_id: pack_id("p"), size_bytes: draft.bytes.len(), chunks: draft.chunks }, Map.new())
+        index.blobs.insert(hash_b, BlobEntry { chunk_id: ChunkId { value: 1 }, offset_in_chunk: 5, length: 10, package_dir: UNKNOWN_PACKAGE_DIR })
+        let encoded: Vec<u8> = index.encode(path)?
+
+        // Act: decode it.
+        let decoded: Result<Index, IndexError> = try Index.decode(encoded.view_of(), path)
+
+        // Assert: overlapping ranges are rejected.
+        assert decoded is .Err(.Database { .. })
+    }
+}
+
+test "Index.decode_blobWithUnknownChunk_fails" {
+    provide { std.sys.Host } {
+        // Arrange: an index that breaks the rule that every blob belongs to a listed chunk.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let path: str = "${directory.path()}/index.sqlite"
+        let index: Index = Index {}
+        add_pack(mut index, hex_hash("a"))
+        let _ = index.chunks.remove(ChunkId { value: 1 })
+        let encoded: Vec<u8> = index.encode(path)?
+
+        // Act: decode it.
+        let decoded: Result<Index, IndexError> = try Index.decode(encoded.view_of(), path)
+
+        // Assert: it is refused, because the blob could not be served.
+        assert decoded is .Err(.Database { .. })
+    }
+}
+
+test "Index.locateChunk_otherSize_returnsNone" {
+    // Arrange: an index with a blob of ten bytes.
+    let index: Index = Index {}
+    add_pack(mut index, "blob")
+
+    // Act and assert: only the right size finds it.
+    assert index.locate_chunk(Digest { hash: "blob", size: 10 }).is_some()
+    assert index.locate_chunk(Digest { hash: "blob", size: 11 }) is .None
+}
+
+test "Index.resolveAndPacksForBlobs_unknownBlob_returnsNone" {
+    // Arrange: an index with two packs.
+    let index: Index = Index {}
+    add_pack(mut index, "a")
+    add_pack(mut index, "b")
+    let empty: Digest = digest_of(b"")
+    let known: Vec<Digest> = [Digest { hash: "b", size: 10 }, empty, Digest { hash: "a", size: 10 }, Digest { hash: "b", size: 10 }]
+
+    // Act: resolve known blobs, derive packs, then try with an unknown blob.
+    let resolved: Option<Vec<str>> = index.resolve_action_blobs(known.view_of())
+    let found: Option<Vec<gha_store.PackId>> = if resolved is .Some(hashes) { index.packs_for_blobs(hashes.view_of()) } else { .None }
+    known.push(Digest { hash: "c", size: 10 })
+    let incomplete: Option<Vec<str>> = index.resolve_action_blobs(known.view_of())
+
+    // Assert: empty blobs are skipped, hashes are sorted and deduped, and one unknown blob fails resolution.
+    assert resolved == .Some(["a", "b"])
+    assert found == .Some([pack_id("a"), pack_id("b")])
+    assert incomplete is .None
+}
+
+test "Index.evictPacks_sharedActionAndMovedBlob_handlesOwnershipByChunk" {
+    // Arrange: two packs, an action needing both, an action needing only the second, and a blob that moved to the second pack.
+    let index: Index = Index {}
+    add_pack(mut index, "gone")
+    add_pack(mut index, "kept")
+    let _ = index.add_action_result("needs both", b"x", ["gone", "kept"], 1)
+    let _ = index.add_action_result("needs one", b"x", ["kept"], 1)
+    index.blobs.insert("kept", BlobEntry { chunk_id: ChunkId { value: 2 }, offset_in_chunk: 0, length: 10, package_dir: "pkg/kept" })
+    let old_chunk: ChunkEntry = index.chunks.lookup(ChunkId { value: 1 }) ?? ChunkEntry { pack_id: pack_id("gone"), offset: 0, length: 0, uncompressed_len: 0, blob_hashes: [] }
+    old_chunk.blob_hashes.push("kept")
+    index.chunks.insert(ChunkId { value: 1 }, old_chunk)
+
+    // Act: evict the first pack.
+    index.evict_packs(pack_set(["gone"]))
+
+    // Assert: the first pack's blob and action are gone, while the moved blob and second action survive.
+    assert index.packs.keys() == [pack_id("kept")]
+    assert index.blobs.keys() == ["kept"]
+    assert index.chunks.len() == 1
+    assert index.action_results.keys() == ["needs one"]
+}
+
+test "Index.refreshAction_knownAction_updatesTime" {
+    // Arrange: an action created at second 1.
+    let index: Index = Index {}
+    add_pack(mut index, "needed")
+    let _ = index.add_action_result("action", b"x", ["needed"], 1)
+
+    // Act: use the action later.
+    index.refresh_action("action", 99)
+
+    // Assert: its timestamp moved forward.
+    assert index.action_results.get("action")?.last_used_unix == 99
+}
+
+test "Index.prune_idleActions_keepsLivePackWithoutPackTtl" {
+    // Arrange: an expired action and a boundary-fresh action (no pack TTL).
+    let index: Index = Index {}
+    let now: i64 = 100 * DAY
+    add_pack(mut index, "old")
+    add_pack(mut index, "recent")
+    let _ = index.add_action_result("old", b"x", ["old"], now - 7 * DAY - 1)
+    let _ = index.add_action_result("recent", b"x", ["recent"], now - 7 * DAY)
+
+    // Act: prune.
+    let _ = index.prune(now)
+
+    // Assert: only the expired action and its unreachable pack are gone.
+    assert index.packs.keys() == [pack_id("recent")]
+    assert index.action_results.keys() == ["recent"]
+}
+
+test "Index.prune_tooManyBytes_dropsLeastRecentlyUsed" {
+    // Arrange: five action results that take 40 MiB together.
+    let index: Index = Index {}
+    for i in 0..5 {
+        let _ = index.add_action_result("action-${i}", Vec.filled(8 * 1024 * 1024, 0u8), [], 1_000 - i.to_i64())
+    }
+
+    // Act: prune.
+    let _ = index.prune(1_000)
+
+    // Assert: only the least recently used one had to go.
+    assert index.action_results.len() == 4
+    assert !index.action_results.contains("action-4")
+}
+
+test "Index.prune_sharedBlobTreeAndMixedChunk_exactGcAndDeadSpaceSurviveReload" {
+    provide { std.sys.Host } {
+        // Arrange: a mixed chunk (private dead + shared live tree) plus a wholly dead chunk in the same pack and an orphan pack.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let path: str = "${directory.path()}/index.sqlite"
+        let index: Index = Index {}
+        let now: i64 = 100 * DAY
+        let dead_hash: str = hex_hash("dead")
+        let shared_tree_hash: str = hex_hash("shared-tree")
+        let wholly_dead_hash: str = hex_hash("wholly-dead")
+        let orphan_hash: str = hex_hash("orphan")
+        let draft: PackDraft = PackDraft {}
+        draft.append(b"0123456789", [Digest { hash: dead_hash.clone(), size: 30 }, Digest { hash: shared_tree_hash.clone(), size: 70 }])
+        draft.append(b"dead-chunk", [Digest { hash: wholly_dead_hash.clone(), size: 20 }])
+        let dirs: Map<str, str> = Map.new()
+        dirs.insert(shared_tree_hash.clone(), "pkg/tree")
+        index.add_pack(UploadedPack { pack_id: pack_id("kept"), size_bytes: draft.bytes.len(), chunks: draft.chunks }, dirs)
+        index.record_read(shared_tree_hash)
+        add_pack(mut index, orphan_hash)
+        let _ = index.add_action_result(hex_hash("old"), b"x", [dead_hash, shared_tree_hash.clone(), wholly_dead_hash], now - 8 * DAY)
+        let _ = index.add_action_result(hex_hash("live"), b"x", [shared_tree_hash.clone()], now)
+
+        // Act: prune and reload the index.
+        let changed: bool = index.prune(now)
+        let before_space: PackSpace = index.all_pack_spaces().get(pack_id("kept"))?
+        let reloaded: Index = Index.decode(index.encode(path)?.view_of(), path)?
+        let after_space: PackSpace = reloaded.all_pack_spaces().get(pack_id("kept"))?
+
+        // Assert: only live blob and mixed chunk remain with original size, offset, observed, package_dir, and dead space survives reload.
+        assert changed
+        assert before_space == after_space
+        assert after_space == PackSpace { size_bytes: 20, transfer_bytes: 10, est_live_bytes: 7, est_dead_bytes: 13 }
+        assert reloaded.packs.keys() == [pack_id("kept")]
+        assert reloaded.blobs.keys() == [shared_tree_hash.clone()]
+        assert reloaded.blobs.get(shared_tree_hash)?.offset_in_chunk == 30
+        assert reloaded.blobs.get(shared_tree_hash)?.observed
+        assert reloaded.blobs.get(shared_tree_hash)?.package_dir == "pkg/tree"
+        assert reloaded.chunks.len() == 1
+        assert reloaded.chunks.get(ChunkId { value: 1 })?.uncompressed_len == 100
+        assert reloaded.chunks.get(ChunkId { value: 1 })?.length == 10
+    }
+}
+
+test "Index.replacePacks_movedBlob_keepsObservedPackageAndHandlesSamePackId" {
+    // Arrange: two packs with an observed blob carrying a package hint, plus a third untouched pack.
+    let index: Index = Index {}
+    let dirs: Map<str, str> = Map.new()
+    dirs.insert("needed", "crates/core")
+    index.add_pack(uploaded_pack("old-1", ["needed", "dead"]), dirs)
+    add_pack(mut index, "old-2")
+    add_pack(mut index, "kept")
+    index.record_read("needed")
+
+    // Act: replace both old packs using the first pack's own id.
+    index.replace_packs(pack_set(["old-1", "old-2"]), [uploaded_pack("old-1", ["needed"])])
+
+    // Assert: live blob moved cleanly with observed and package_dir intact, dead blobs dropped, and pack exists once.
+    let moved: BlobEntry = index.blobs.get("needed")?
+    assert index.packs_for_blobs(["needed"]) == .Some([pack_id("old-1")])
+    assert moved.observed && moved.package_dir == "crates/core"
+    assert !index.blobs.contains("dead") && !index.blobs.contains("old-2") && index.blobs.contains("kept")
+    assert index.packs.len() == 2 && index.chunks.len() == 2
+}
+
+test "Index.prune_observedBlobOfExpiredAction_isStillDropped" {
+    // Arrange: an expired action with an observed blob and a live action with an unobserved blob.
+    let index: Index = Index {}
+    let now: i64 = 100 * DAY
+    add_pack(mut index, "old")
+    add_pack(mut index, "live")
+    index.record_read("old")
+    let _ = index.add_action_result("expired", b"x", ["old"], now - 8 * DAY)
+    let _ = index.add_action_result("live", b"x", ["live"], now)
+
+    // Act: prune.
+    let changed: bool = index.prune(now)
+
+    // Assert: observed never keeps expired data alive, and unobserved live data stays.
+    assert changed
+    assert !index.blobs.contains("old") && index.blobs.contains("live")
+    assert !index.blobs.get("live")?.observed
+}
+
+test "Index.allPackSpaces_hugeChunk_estimatesWithoutOverflow" {
+    // Arrange: a 5 GiB compressed chunk with a 5 GiB live blob and a 5 GiB dead hole.
+    let index: Index = Index {}
+    let five_gib: u64 = 5 * 1024 * 1024 * 1024
+    index.packs.insert(pack_id("big"), PackEntry { size_bytes: five_gib })
+    index.chunks.insert(ChunkId { value: 1 }, ChunkEntry {
+        pack_id: pack_id("big"), offset: 0, length: five_gib, uncompressed_len: 2 * five_gib, blob_hashes: ["live"],
+    })
+    index.blobs.insert("live", BlobEntry { chunk_id: ChunkId { value: 1 }, offset_in_chunk: 0, length: five_gib, package_dir: "pkg" })
+
+    // Act: compute pack space estimates.
+    let space: PackSpace = index.all_pack_spaces().get(pack_id("big"))?
+
+    // Assert: roughly half live and half dead without overflowing u64.
+    assert space.transfer_bytes == five_gib
+    assert space.est_live_bytes > 0 && space.est_live_bytes < five_gib
+    assert space.est_dead_bytes == five_gib - space.est_live_bytes
+}
+
+test "Index.encodeDecode_preservesSavedDayAndUnchangedAddActionResultReturnsFalse" {
+    provide { std.sys.Host } {
+        // Arrange: an index with a saved UTC day and an action result.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let database_path: str = "${directory.path()}/index.sqlite"
+        let index: Index = Index {}
+        let blob_hash: str = hex_hash("p")
+        let action_hash: str = hex_hash("a")
+        add_pack(mut index, blob_hash)
+        let first_add: bool = index.add_action_result(action_hash, b"v", [blob_hash.clone()], 10 * DAY)
+        let same_add: bool = index.add_action_result(action_hash, b"v", [blob_hash.clone()], 10 * DAY + 5)
+        index.mark_saved(10 * DAY)
+        let marked: bool = index.mark_pack_no_gain(pack_id(blob_hash), 0)
+        let merge_live: Map<gha_store.PackId, u64> = Map.new()
+        merge_live.insert(pack_id(blob_hash), 10)
+        let merge_marked: bool = index.mark_packs_merge_no_gain(merge_live)
+
+        // Act: round-trip the index.
+        let decoded: Index = Index.decode(index.encode(database_path)?.view_of(), database_path)?
+
+        // Assert: saved_day, Some(0) solo marker, and merge marker persisted without colliding with None, and identical upsert returned false.
+        assert first_add && !same_add && marked && merge_marked
+        assert decoded.saved_day == 10
+        assert decoded.packs.get(pack_id(blob_hash))?.no_gain_live_bytes == .Some(0)
+        assert decoded.packs.get(pack_id(blob_hash))?.no_gain_merge_live == .Some(10)
+        assert !decoded.needs_usage_save(10 * DAY + 100)
+        assert decoded.needs_usage_save(11 * DAY)
+    }
+}
+
+test "Index.anyMethod_randomSteps_matchesModel" {
+    provide { std.sys.Host } {
+        // Arrange: a place for the database, and counters that show what the steps covered.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let database_path: str = "${directory.path()}/index.sqlite"
+        let coverage: Coverage = Coverage {}
+
+        // Act: take random steps, comparing the index with the model after each one, and sometimes after saving and loading it.
+        verify.property(name: "index_model", seed: 5, trials: 200) { mut tape =>
+            let index: Index = Index {}
+            let model: IndexModel = IndexModel {}
+            for _ in 0..tape.uint_span(1, 25) {
+                take_step(mut index, mut model, mut coverage, mut tape)
+                if !matches_model(index, model) { return false }
+            }
+            // Writing a database is slow, so only some trials do it.
+            if tape.pick(8) != 0 { return true }
+            let .Ok(encoded) = (try index.encode(database_path)) else { return false }
+            let .Ok(decoded) = (try Index.decode(encoded.view_of(), database_path)) else { return false }
+            coverage.reloads += 1
+            decoded == index && matches_model(decoded, model)
+        }
+
+        // Assert: every kind of step had an effect, including reads, replacements with id reuse, and mixed-chunk holes.
+        assert coverage.actions_added > 0 && coverage.actions_evicted > 0
+        assert coverage.blobs_read > 0 && coverage.packs_replaced > 0 && coverage.pack_ids_reused > 0
+        assert coverage.blobs_pruned > 0 && coverage.holes_created > 0 && coverage.reloads > 0
+    }
+}
+
+test "Index.encode_schema_dropsUniqueHashIndexesAndStoresRawBlobs" {
+    provide { std.sys.Host } {
+        // Arrange: an index with one blob and one action.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let path: str = "${directory.path()}/inspect.sqlite"
+        let index: Index = Index {}
+        let blob_hash: str = hex_hash("raw-blob")
+        add_pack(mut index, blob_hash)
+        let _ = index.add_action_result(hex_hash("raw-action"), b"payload", [blob_hash], 42)
+        let db_bytes: Vec<u8> = std.compress.zstd.decompress(index.encode(path)?.view_of(), 1024 * 1024)?
+        std.sys.Fs.write_atomic(path, db_bytes.view_of())?
+
+        // Act: inspect sqlite_master autoindexes and stored hash column types/lengths.
+        let db: bsqlite.Database = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let auto_indexes: bsqlite.RowSet = db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('ac', 'cas')")?
+        let ac_hash_info: bsqlite.RowSet = db.query("SELECT typeof(action_hash), length(action_hash) FROM ac")?
+        let cas_hash_info: bsqlite.RowSet = db.query("SELECT typeof(blob_hash), length(blob_hash) FROM cas")?
+
+        // Assert: neither table has a secondary index, and both store 32-byte raw blobs.
+        assert auto_indexes.len() == 0
+        assert text_at(ac_hash_info, 0, 0)? == "blob" && integer_at(ac_hash_info, 0, 1)? == 32
+        assert text_at(cas_hash_info, 0, 0)? == "blob" && integer_at(cas_hash_info, 0, 1)? == 32
+    }
+}
+
+test "Index.decode_invalidHashBlobLengthOrType_fails" {
+    provide { std.sys.Host } {
+        // Arrange: a valid encoded index mutated to hold a short BLOB hash, a TEXT hash, and a duplicate hash.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let index: Index = Index {}
+        let blob_hash: str = hex_hash("dup-blob")
+        add_pack(mut index, blob_hash)
+        let _ = index.add_action_result(hex_hash("dup-action"), b"x", [blob_hash], 1)
+        let src_path: str = "${directory.path()}/src.sqlite"
+        let dst_path: str = "${directory.path()}/dst.sqlite"
+        let base_db: Vec<u8> = std.compress.zstd.decompress(index.encode(src_path)?.view_of(), 1024 * 1024)?
+        std.sys.Fs.write_atomic(src_path, base_db.view_of())?
+        let short_blob: Vec<u8> = mutate_sqlite(src_path, "UPDATE cas SET blob_hash = X'0102'")?
+        std.sys.Fs.write_atomic(src_path, base_db.view_of())?
+        let text_hash: Vec<u8> = mutate_sqlite(src_path, "UPDATE ac SET action_hash = 'not-a-blob'")?
+        std.sys.Fs.write_atomic(src_path, base_db.view_of())?
+        let duplicate_blob: Vec<u8> = mutate_sqlite(src_path, "INSERT INTO cas SELECT 2, blob_hash, chunk_id, 10, 0, package_dir, observed FROM cas WHERE blob_id = 1")?
+
+        // Act and assert: decoding rejects short blobs, text hashes, and duplicate hashes.
+        assert (try Index.decode(short_blob.view_of(), dst_path)) is .Err(.Database { .. })
+        assert (try Index.decode(text_hash.view_of(), dst_path)) is .Err(.Database { .. })
+        assert (try Index.decode(duplicate_blob.view_of(), dst_path)) is .Err(.Database { .. })
+    }
+}

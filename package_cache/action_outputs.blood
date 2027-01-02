@@ -1,0 +1,197 @@
+/// Finds the blobs that an action result refers to, and the package that each belongs to.
+namespace package_cache
+
+/// Package of blobs whose path does not tell.
+pub const UNKNOWN_PACKAGE_DIR: str = "_misc"
+
+/// Package of `Tree` blobs describing output directories, packed separately from regular output files.
+/// Uses `:` because it cannot appear in real Weld, Buck2, or Bazel package paths.
+pub const TREE_PACKAGE_DIR: str = ":trees"
+
+priv const WELD_OUTPUT_ROOT: str = "weld-out"
+priv const WELD_GENERATED_DIR: str = "gen"
+priv const WELD_ROOT_PACKAGE_MARKER: str = "_root"
+priv const WELD_SHORT_HASH_LEN: u64 = 8
+priv const BUCK2_OUTPUT_ROOT: str = "buck-out"
+priv const BUCK2_CONFIG_HASH_LEN: u64 = 16
+priv const BAZEL_OUTPUT_ROOT: str = "bazel-out"
+priv const BAZEL_BIN_DIR: str = "bin"
+priv const BAZEL_EXTERNAL_DIR: str = "external"
+
+@derive(std.Eq, std.Show)
+pub struct OutputBlob {
+    pub digest: Digest
+    pub package_dir: str
+}
+
+/// An action result or a `Tree` cannot be read, so its blobs are not known.
+@derive(Copy, std.Eq, std.Show)
+pub struct UnreadableOutputs {}
+
+/// Returns the digests of the `Tree` blobs that describe the output directories of an action.
+pub fn tree_digests(action_result: [u8]) -> Vec<Digest> fails { UnreadableOutputs } {
+    let digests: Vec<Digest> = []
+    for directory in decode_action_result(action_result)?.output_directories {
+        digests.push(output_digest(directory.tree_digest)?)
+    }
+    digests
+}
+
+/// Returns every blob that an action result refers to, directly or through `trees`, which holds each of
+/// [[tree_digests]] by its hash.
+pub fn output_blobs(action_result: [u8], trees: Map<str, Vec<u8>>) -> Vec<OutputBlob> fails { UnreadableOutputs } {
+    let decoded: build.bazel.remote.execution.v2.ActionResult = decode_action_result(action_result)?
+    let blobs: Vec<OutputBlob> = []
+    let main_package_dir: Option<str> = .None
+    for file in decoded.output_files {
+        let package_dir: str = package_dir_from_path(file.path)
+        if main_package_dir is .None {
+            main_package_dir = .Some(package_dir.clone())
+        }
+        blobs.push(OutputBlob { digest: output_digest(file.digest)?, package_dir })
+    }
+    for directory in decoded.output_directories {
+        let package_dir: str = package_dir_from_path(directory.path)
+        if main_package_dir is .None {
+            main_package_dir = .Some(package_dir.clone())
+        }
+        let tree_digest: Digest = output_digest(directory.tree_digest)?
+        let tree: Vec<u8> = trees.lookup(tree_digest.hash) ?? fail UnreadableOutputs {}
+        for digest in tree_file_digests(tree.view_of())? {
+            blobs.push(OutputBlob { digest: digest.clone(), package_dir: package_dir.clone() })
+        }
+        blobs.push(OutputBlob { digest: tree_digest, package_dir: TREE_PACKAGE_DIR })
+    }
+    let log_package_dir: str = main_package_dir ?? UNKNOWN_PACKAGE_DIR
+    for log in [decoded.stdout_digest, decoded.stderr_digest] {
+        if log.is_some() {
+            blobs.push(OutputBlob { digest: output_digest(log)?, package_dir: log_package_dir.clone() })
+        }
+    }
+    blobs
+}
+
+/// Returns the grouping package directory for a Weld, Buck2, or Bazel output path, or
+/// [[UNKNOWN_PACKAGE_DIR]] when the path does not match any supported layout.
+/// - Weld: `weld-out/gen/<cfg_hash8>/<repo_hash8>/<depth>/<pkg...>/<target>/<short_path>`
+///   (returns `<repo_hash8>` when `depth == 0` with `_root`, else `<repo_hash8>/<pkg...>`).
+/// - Buck2: `buck-out/<iso>/<gen|art>/<cell>/[<16-hex-cfg>/]<pkg...>/__<target>__/<file>`
+///   (returns `<cell>/<pkg...>` or `<cell>`).
+/// - Bazel: `bazel-out/<cfg>/bin/[external/<repo>/]<pkg...>/<file>`
+///   (returns `<repo>/<pkg...>`, `<repo>`, or `<pkg...>`).
+pub fn package_dir_from_path(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.is_empty() {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    if parts[0] == WELD_OUTPUT_ROOT {
+        return weld_package_dir(parts)
+    }
+    if parts[0] == BUCK2_OUTPUT_ROOT {
+        return buck2_package_dir(parts)
+    }
+    if parts[0] == BAZEL_OUTPUT_ROOT {
+        return bazel_package_dir(parts)
+    }
+    UNKNOWN_PACKAGE_DIR
+}
+
+priv fn weld_package_dir(parts: Vec<str>) -> str {
+    if parts.len() < 8 || parts[1] != WELD_GENERATED_DIR {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    if !is_hex_hash(parts[2], WELD_SHORT_HASH_LEN) || !is_hex_hash(parts[3], WELD_SHORT_HASH_LEN) {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    let depth: u64 = std.num.parse_u64(parts[4]) catch {
+        Malformed { .. } => return UNKNOWN_PACKAGE_DIR,
+        std.Overflow { .. } => return UNKNOWN_PACKAGE_DIR,
+    }
+    if depth == 0 {
+        return if parts[5] == WELD_ROOT_PACKAGE_MARKER { parts[3].clone() } else { UNKNOWN_PACKAGE_DIR }
+    }
+    if depth > parts.len() - 7 {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    let package: str = join_non_empty_segments(parts, 5, 5 + depth) ?? return UNKNOWN_PACKAGE_DIR
+    "${parts[3]}/$package"
+}
+
+priv fn buck2_package_dir(parts: Vec<str>) -> str {
+    if parts.len() < 6 || parts[1].is_empty() || (parts[2] != "gen" && parts[2] != "art") || parts[3].is_empty() {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    let start: u64 = if is_hex_hash(parts[4], BUCK2_CONFIG_HASH_LEN) { 5 } else { 4 }
+    let end: u64 = start
+    while end + 1 < parts.len() && !(parts[end].starts_with("__") && parts[end].ends_with("__")) {
+        end += 1
+    }
+    if end == start {
+        return parts[3].clone()
+    }
+    let package: str = join_non_empty_segments(parts, start, end) ?? return UNKNOWN_PACKAGE_DIR
+    "${parts[3]}/$package"
+}
+
+priv fn bazel_package_dir(parts: Vec<str>) -> str {
+    if parts.len() < 4 || parts[1].is_empty() || parts[2] != BAZEL_BIN_DIR {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    let package_end: u64 = parts.len() - 1
+    if parts[3] == BAZEL_EXTERNAL_DIR {
+        if parts.len() < 6 || parts[4].is_empty() {
+            return UNKNOWN_PACKAGE_DIR
+        }
+        if package_end == 5 {
+            return parts[4].clone()
+        }
+        let package: str = join_non_empty_segments(parts, 5, package_end) ?? return UNKNOWN_PACKAGE_DIR
+        return "${parts[4]}/$package"
+    }
+    if package_end == 3 {
+        return UNKNOWN_PACKAGE_DIR
+    }
+    join_non_empty_segments(parts, 3, package_end) ?? UNKNOWN_PACKAGE_DIR
+}
+
+priv fn join_non_empty_segments(parts: Vec<str>, start: u64, end: u64) -> Option<str> {
+    for index in start..end {
+        if parts[index].is_empty() {
+            return .None
+        }
+    }
+    .Some(std.text.join(parts.slice(start, end), "/"))
+}
+
+priv fn is_hex_hash(part: str, expected_len: u64) -> bool {
+    part.len() == expected_len && std.enc.is_lower_hex(part)
+}
+
+priv fn tree_file_digests(tree: [u8]) -> Vec<Digest> fails { UnreadableOutputs } {
+    let decoded: build.bazel.remote.execution.v2.Tree =
+        build.bazel.remote.execution.v2.Tree.decode(tree, stored_message_options()) catch { _ => fail UnreadableOutputs {} }
+    let digests: Vec<Digest> = []
+    for file in (decoded.root ?? fail UnreadableOutputs {}).files {
+        digests.push(output_digest(file.digest)?)
+    }
+    for directory in decoded.children {
+        for file in directory.files {
+            digests.push(output_digest(file.digest)?)
+        }
+    }
+    digests
+}
+
+priv fn decode_action_result(action_result: [u8]) -> build.bazel.remote.execution.v2.ActionResult fails { UnreadableOutputs } {
+    build.bazel.remote.execution.v2.ActionResult.decode(action_result, stored_message_options()) catch { _ => fail UnreadableOutputs {} }
+}
+
+priv fn output_digest(digest: Option<build.bazel.remote.execution.v2.Digest>) -> Digest fails { UnreadableOutputs } {
+    let .Some(received) = digest else { fail UnreadableOutputs {} }
+    Digest.parse(received.hash, received.size_bytes) catch { InvalidDigest {} => fail UnreadableOutputs {} }
+}
+
+/// A `Tree` can be larger than a request, because clients may stream it.
+priv fn stored_message_options() -> proto.Options {
+    proto.Options { max_message_bytes: 256 * 1024 * 1024 }
+}

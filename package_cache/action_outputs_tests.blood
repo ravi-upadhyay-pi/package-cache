@@ -1,0 +1,177 @@
+/// Tests for the blobs and packages of action results.
+namespace package_cache
+
+test "packageDirFromPath_weldOutputPaths_returnsRepoScopedPackage" {
+    // Act and assert: nested packages return `<repo>/<pkg>`, and root packages return `<repo>`.
+    assert package_dir_from_path("${TARGET_DIR}/2/crates/graph/graph/lib/graph.rlib") == "${REPO_HASH}/crates/graph"
+    assert package_dir_from_path("${TARGET_DIR}/1/crates/graph/graph.rlib") == "${REPO_HASH}/crates"
+    assert package_dir_from_path("${TARGET_DIR}/0/_root/graph/graph.rlib") == REPO_HASH
+}
+
+test "packageDirFromPath_buck2OutputPaths_returnsCellScopedPackage" {
+    // Act and assert: prefix, optional 16-hex config, target, and file are stripped while keeping cell.
+    assert package_dir_from_path("buck-out/v2/gen/root/0123456789abcdef/crates/graph/__graph__/lib/graph.rlib") == "root/crates/graph"
+    assert package_dir_from_path("buck-out/v2/art/root/crates/graph/__graph__/0123456789abcdef/graph.rlib") == "root/crates/graph"
+    assert package_dir_from_path("buck-out/v2/gen/root/0123456789abcdef/crates/graph/graph.rlib") == "root/crates/graph"
+    assert package_dir_from_path("buck-out/v2/gen/root/0123456789abcdef/__graph__/graph.rlib") == "root"
+    assert package_dir_from_path("buck-out/v2/gen/root/__graph__/graph.rlib") == "root"
+}
+
+test "packageDirFromPath_bazelOutputPaths_returnsPackageOrRepoScopedPackage" {
+    // Act and assert: main repo returns `<pkg...>`, external repo returns `<repo>/<pkg...>` or `<repo>`.
+    assert package_dir_from_path("bazel-out/k8-fastbuild/bin/crates/graph/libgraph.rlib") == "crates/graph"
+    assert package_dir_from_path("bazel-out/darwin_arm64-opt/bin/app/main") == "app"
+    assert package_dir_from_path("bazel-out/k8-fastbuild/bin/external/rules_rust/util/lib.rlib") == "rules_rust/util"
+    assert package_dir_from_path("bazel-out/k8-fastbuild/bin/external/my_repo/lib.a") == "my_repo"
+}
+
+test "packageDirFromPath_invalidPaths_returnsUnknown" {
+    // Act and assert: malformed Weld, Buck2, Bazel, and unrelated paths return unknown.
+    assert package_dir_from_path("${TARGET_DIR}/0/graph/graph.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("${TARGET_DIR}/0/other/graph/graph.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("${TARGET_DIR}/3/crates/graph/graph/lib.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("${TARGET_DIR}/1/crates/graph") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("${TARGET_DIR}/1//graph/lib.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("${TARGET_DIR}/bad/crates/graph/lib.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("weld-out/gen/NOTHEX00/${REPO_HASH}/1/a/t/file") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("weld-out/ext/${REPO_HASH}/crates/graph/lib.rs") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("buck-out/v2/other/root/crates/__graph__/graph.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("buck-out/v2/gen/root/0123456789abcdef//__graph__/graph.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("buck-out/v2/gen//crates/__graph__/graph.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("buck-out/v2/gen/root/file") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("bazel-out/k8-fastbuild/genfiles/crates/graph/lib.rlib") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("bazel-out/k8-fastbuild/bin/out.bin") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("bazel-out/k8-fastbuild/bin/external/my_repo") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("bazel-out/k8-fastbuild/bin/external//lib.a") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("bazel-out/k8-fastbuild/bin//pkg/file") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("bazel-out//bin/pkg/file") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("crates/graph/src/deep/down/lib.rs") == UNKNOWN_PACKAGE_DIR
+    assert package_dir_from_path("") == UNKNOWN_PACKAGE_DIR
+}
+
+test "outputBlobs_filesDirectoriesAndLogs_returnsAll" {
+    // Arrange: an action with a file, a directory and both logs.
+    let tree: Vec<u8> = tree_of(digest_of(b"top"), digest_of(b"nested"))
+    let action_result: Vec<u8> = build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_files: [build.bazel.remote.execution.v2.OutputFile { path: weld_output_path("a", "t", "file"), digest: .Some(to_proto(digest_of(b"file"))) }],
+        output_directories: [
+            build.bazel.remote.execution.v2.OutputDirectory { path: weld_output_path("b", "t", "dir"), tree_digest: .Some(to_proto(digest_of(tree.view_of()))) },
+        ],
+        stdout_digest: .Some(to_proto(digest_of(b"stdout"))),
+        stderr_digest: .Some(to_proto(digest_of(b""))),
+    })
+    let trees: Map<str, Vec<u8>> = Map.new()
+    trees.insert(digest_of(tree.view_of()).hash.clone(), tree.clone())
+
+    // Act: collect its blobs.
+    let blobs: Vec<OutputBlob> = output_blobs(action_result.view_of(), trees)?
+
+    // Assert: files in the directory belong to its package, and logs to the package of the first output.
+    assert tree_digests(action_result.view_of())? == [digest_of(tree.view_of())]
+    assert blobs == [
+        OutputBlob { digest: digest_of(b"file"), package_dir: "${REPO_HASH}/a" },
+        OutputBlob { digest: digest_of(b"top"), package_dir: "${REPO_HASH}/b" },
+        OutputBlob { digest: digest_of(b"nested"), package_dir: "${REPO_HASH}/b" },
+        OutputBlob { digest: digest_of(tree.view_of()), package_dir: TREE_PACKAGE_DIR },
+        OutputBlob { digest: digest_of(b"stdout"), package_dir: "${REPO_HASH}/a" },
+        OutputBlob { digest: digest_of(b""), package_dir: "${REPO_HASH}/a" },
+    ]
+}
+
+test "outputBlobs_missingOrDamagedTree_fails" {
+    // Arrange: an action with a directory, and trees that lack it or hold other bytes for it.
+    let tree_digest: Digest = digest_of(b"tree")
+    let action_result: Vec<u8> = directory_result(weld_output_path("a", "t", "dir"), tree_digest)
+    let damaged: Map<str, Vec<u8>> = Map.new()
+    damaged.insert(tree_digest.hash.clone(), b"\xff\xff")
+
+    // Act and assert: the blobs are reported as unknown.
+    assert (try output_blobs(action_result.view_of(), Map.new())) is .Err(UnreadableOutputs {})
+    assert (try output_blobs(action_result.view_of(), damaged)) is .Err(UnreadableOutputs {})
+}
+
+test "outputBlobs_damagedActionResult_fails" {
+    // Act and assert: bytes that are no message are reported.
+    assert (try output_blobs(b"\xff\xff", Map.new())) is .Err(UnreadableOutputs {})
+}
+
+test "outputBlobs_emptyDirectoryVsEmptyBlobTree_distinguishesMissingRoot" {
+    // Arrange: a valid empty directory tree (non-empty protobuf) and a zero-byte blob (missing root).
+    let empty_dir_tree: Vec<u8> = build.bazel.remote.execution.v2.Tree.encode(build.bazel.remote.execution.v2.Tree {
+        root: .Some(build.bazel.remote.execution.v2.Directory {}),
+    })
+    let empty_dir_digest: Digest = digest_of(empty_dir_tree.view_of())
+    let empty_dir_action: Vec<u8> = directory_result(weld_output_path("a", "t", "empty"), empty_dir_digest)
+    let trees: Map<str, Vec<u8>> = Map.new()
+    trees.insert(empty_dir_digest.hash.clone(), empty_dir_tree.clone())
+    let zero_blob_action: Vec<u8> = directory_result(weld_output_path("a", "t", "zero"), digest_of(b""))
+    let zero_trees: Map<str, Vec<u8>> = Map.new()
+    zero_trees.insert(EMPTY_BLOB_HASH.clone(), b"")
+
+    // Act: collect blobs for both actions.
+    let valid_blobs: Vec<OutputBlob> = output_blobs(empty_dir_action.view_of(), trees)?
+    let zero_outcome: Result<Vec<OutputBlob>, UnreadableOutputs> = try output_blobs(zero_blob_action.view_of(), zero_trees)
+
+    // Assert: the empty directory succeeds, while a zero-byte tree lacks a root and fails.
+    assert !empty_dir_digest.is_empty()
+    assert valid_blobs == [OutputBlob { digest: empty_dir_digest, package_dir: TREE_PACKAGE_DIR }]
+    assert zero_outcome is .Err(UnreadableOutputs {})
+}
+
+test "outputBlobs_outputDirectories_groupsTreesUnderDedicatedPackageDir" {
+    // Arrange: two output directories in different packages plus a stdout log.
+    let first_tree: Vec<u8> = tree_of(digest_of(b"first-top"), digest_of(b"first-nested"))
+    let second_tree: Vec<u8> = tree_of(digest_of(b"second-top"), digest_of(b"second-nested"))
+    let first_tree_digest: Digest = digest_of(first_tree.view_of())
+    let second_tree_digest: Digest = digest_of(second_tree.view_of())
+    let action_result: Vec<u8> = build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_directories: [
+            build.bazel.remote.execution.v2.OutputDirectory { path: weld_output_path("alpha", "t1", "dir"), tree_digest: .Some(to_proto(first_tree_digest)) },
+            build.bazel.remote.execution.v2.OutputDirectory { path: weld_output_path("beta", "t2", "dir"), tree_digest: .Some(to_proto(second_tree_digest)) },
+        ],
+        stdout_digest: .Some(to_proto(digest_of(b"log"))),
+    })
+    let trees: Map<str, Vec<u8>> = Map.new()
+    trees.insert(first_tree_digest.hash.clone(), first_tree)
+    trees.insert(second_tree_digest.hash.clone(), second_tree)
+
+    // Act: collect the output blobs.
+    let blobs: Vec<OutputBlob> = output_blobs(action_result.view_of(), trees)?
+
+    // Assert: both tree blobs share `:trees`, directory files keep their packages, and logs avoid `:trees`.
+    assert blobs == [
+        OutputBlob { digest: digest_of(b"first-top"), package_dir: "${REPO_HASH}/alpha" },
+        OutputBlob { digest: digest_of(b"first-nested"), package_dir: "${REPO_HASH}/alpha" },
+        OutputBlob { digest: first_tree_digest, package_dir: TREE_PACKAGE_DIR },
+        OutputBlob { digest: digest_of(b"second-top"), package_dir: "${REPO_HASH}/beta" },
+        OutputBlob { digest: digest_of(b"second-nested"), package_dir: "${REPO_HASH}/beta" },
+        OutputBlob { digest: second_tree_digest, package_dir: TREE_PACKAGE_DIR },
+        OutputBlob { digest: digest_of(b"log"), package_dir: "${REPO_HASH}/alpha" },
+    ]
+}
+
+test "outputBlobs_emptyOutputDirectoryAndLog_assignsLogToDirectoryPackage" {
+    // Arrange: an action with only an empty output directory and a stdout log.
+    let empty_tree: Vec<u8> = build.bazel.remote.execution.v2.Tree.encode(build.bazel.remote.execution.v2.Tree {
+        root: .Some(build.bazel.remote.execution.v2.Directory {}),
+    })
+    let empty_tree_digest: Digest = digest_of(empty_tree.view_of())
+    let action_result: Vec<u8> = build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_directories: [
+            build.bazel.remote.execution.v2.OutputDirectory { path: weld_output_path("empty_pkg", "t", "dir"), tree_digest: .Some(to_proto(empty_tree_digest)) },
+        ],
+        stdout_digest: .Some(to_proto(digest_of(b"log"))),
+    })
+    let trees: Map<str, Vec<u8>> = Map.new()
+    trees.insert(empty_tree_digest.hash.clone(), empty_tree)
+
+    // Act: collect the output blobs.
+    let blobs: Vec<OutputBlob> = output_blobs(action_result.view_of(), trees)?
+
+    // Assert: the tree uses `:trees` and the log inherits the output directory package instead of `_misc`.
+    assert TREE_PACKAGE_DIR == ":trees"
+    assert blobs == [
+        OutputBlob { digest: empty_tree_digest, package_dir: TREE_PACKAGE_DIR },
+        OutputBlob { digest: digest_of(b"log"), package_dir: "${REPO_HASH}/empty_pkg" },
+    ]
+}

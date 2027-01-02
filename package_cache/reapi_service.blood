@@ -1,0 +1,296 @@
+/// Answers Remote Execution API, `ByteStream` and `Admin` calls from an [[Engine]].
+namespace package_cache
+
+pub const FLUSH_PATH: str = "/package_cache.admin.Admin/Flush"
+
+priv const READ_PART_BYTES: u64 = 256 * 1024
+
+/// Answers one call. The caller sends the final status.
+pub fn handle_call(engine: Engine, mut connection: Connection, path: str)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { PeerGone, grpc.Status } {
+    let request: Vec<u8> = connection.next_request()? ?? fail grpc.Status.invalid_argument("the request has no message")
+    let reply: Vec<u8> = match path {
+        "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities" => get_capabilities(engine.is_writable()),
+        "/build.bazel.remote.execution.v2.ActionCache/GetActionResult" => get_action_result(engine, request.view_of())?,
+        "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult" => update_action_result(engine, request.view_of())?,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs" => find_missing_blobs(engine, request.view_of())?,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs" => batch_read_blobs(engine, request.view_of())?,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs" => batch_update_blobs(engine, request.view_of())?,
+        "/google.bytestream.ByteStream/Read" => return stream_blob_to_client(engine, mut connection, request.view_of())?,
+        "/google.bytestream.ByteStream/Write" => stream_blob_from_client(engine, mut connection, move request)?,
+        method if method == FLUSH_PATH => flush(engine),
+        _ => fail grpc.Status.unimplemented("unknown method ${path}"),
+    }
+    connection.send_reply(reply.view_of())?
+}
+
+pub fn get_capabilities(update_enabled: bool) -> Vec<u8> {
+    let version: build.bazel.semver.SemVer = build.bazel.semver.SemVer { major: 2 }
+    build.bazel.remote.execution.v2.ServerCapabilities.encode(build.bazel.remote.execution.v2.ServerCapabilities {
+        cache_capabilities: .Some(build.bazel.remote.execution.v2.CacheCapabilities {
+            digest_functions: [.Sha256],
+            action_cache_update_capabilities: .Some(build.bazel.remote.execution.v2.ActionCacheUpdateCapabilities { update_enabled }),
+            max_batch_total_size_bytes: MAX_BATCH_BYTES.to_i64(),
+            supported_compressors: [.Identity],
+        }),
+        low_api_version: .Some(version.clone()),
+        high_api_version: .Some(version),
+    })
+}
+
+pub fn get_action_result(engine: Engine, request: [u8]) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { grpc.Status } {
+    let decoded: build.bazel.remote.execution.v2.GetActionResultRequest =
+        build.bazel.remote.execution.v2.GetActionResultRequest.decode(request, decode_options()) catch { _ => fail malformed_request() }
+    let action: Digest = parse_digest(decoded.action_digest)?
+    let found: Option<Vec<u8>> = engine.get_action_result(action) catch { error => fail read_status("action ${action.hash}", error) }
+    found ?? fail grpc.Status.not_found("no result for action ${action.hash}")
+}
+
+pub fn update_action_result(engine: Engine, request: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let decoded: build.bazel.remote.execution.v2.UpdateActionResultRequest =
+        build.bazel.remote.execution.v2.UpdateActionResultRequest.decode(request, decode_options()) catch { _ => fail malformed_request() }
+    let action: Digest = parse_digest(decoded.action_digest)?
+    let .Some(result) = decoded.action_result else { fail malformed_request() }
+    let action_result: Vec<u8> = build.bazel.remote.execution.v2.ActionResult.encode(result)
+    engine.put_action_result(action, action_result.clone())
+    action_result
+}
+
+pub fn find_missing_blobs(engine: Engine, request: [u8]) -> Vec<u8> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { grpc.Status } {
+    let decoded: build.bazel.remote.execution.v2.FindMissingBlobsRequest =
+        build.bazel.remote.execution.v2.FindMissingBlobsRequest.decode(request, decode_options()) catch { _ => fail malformed_request() }
+    let digests: Vec<Digest> = [parse_digest(.Some(digest.clone()))? for digest in decoded.blob_digests]
+    let missing: Vec<Digest> = engine.find_missing_blobs(digests.view_of()) catch { error => fail read_status("blobs", error) }
+    let reply: build.bazel.remote.execution.v2.FindMissingBlobsResponse = build.bazel.remote.execution.v2.FindMissingBlobsResponse {
+        missing_blob_digests: [build.bazel.remote.execution.v2.Digest { hash: digest.hash.clone(), size_bytes: digest.size.to_i64() } for digest in missing],
+    }
+    build.bazel.remote.execution.v2.FindMissingBlobsResponse.encode(reply)
+}
+
+pub fn batch_read_blobs(engine: Engine, request: [u8]) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { grpc.Status } {
+    let decoded: build.bazel.remote.execution.v2.BatchReadBlobsRequest =
+        build.bazel.remote.execution.v2.BatchReadBlobsRequest.decode(request, decode_options()) catch { _ => fail malformed_request() }
+    engine.record_batch_read(decoded.digests.len())
+    let valid_digests: Vec<Digest> = []
+    for digest in decoded.digests {
+        if (try parse_digest(.Some(digest.clone()))) is .Ok(parsed) && !parsed.is_empty() {
+            valid_digests.push(parsed)
+        }
+    }
+    let prefetched: PrefetchOutcome = engine.prefetch_blobs(valid_digests.view_of())
+    let reply: build.bazel.remote.execution.v2.BatchReadBlobsResponse = build.bazel.remote.execution.v2.BatchReadBlobsResponse {}
+    for digest in decoded.digests {
+        let data: Result<Vec<u8>, grpc.Status> = try read_batch_item(engine, .Some(digest.clone()), mut prefetched)
+        reply.responses.push(build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response {
+            digest: .Some(digest.clone()),
+            status: .Some(item_status(data)),
+            data: data.ok() ?? [],
+        })
+    }
+    build.bazel.remote.execution.v2.BatchReadBlobsResponse.encode(reply)
+}
+
+pub fn batch_update_blobs(engine: Engine, request: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { grpc.Status } {
+    let decoded: build.bazel.remote.execution.v2.BatchUpdateBlobsRequest =
+        build.bazel.remote.execution.v2.BatchUpdateBlobsRequest.decode(request, decode_options()) catch { _ => fail malformed_request() }
+    let reply: build.bazel.remote.execution.v2.BatchUpdateBlobsResponse = build.bazel.remote.execution.v2.BatchUpdateBlobsResponse {}
+    for item in decoded.requests {
+        let stored: Result<(), grpc.Status> = try store_blob(engine, item.digest, item.data.view_of())
+        reply.responses.push(build.bazel.remote.execution.v2.BatchUpdateBlobsResponse_Response {
+            digest: item.digest.clone(),
+            status: .Some(item_status(stored)),
+        })
+    }
+    build.bazel.remote.execution.v2.BatchUpdateBlobsResponse.encode(reply)
+}
+
+pub fn flush(engine: Engine) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    package_cache.admin.FlushResponse.encode(match try engine.flush() {
+        .Ok(summary) => package_cache.admin.FlushResponse { ok: true, summary: summary.format() },
+        .Err(error) => package_cache.admin.FlushResponse { error: error.reason.clone() },
+    })
+}
+
+/// Sends one blob in parts, reading each from disk only when the client can take it.
+priv fn stream_blob_to_client(engine: Engine, mut connection: Connection, request: [u8])
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { PeerGone, grpc.Status } {
+    let decoded: google.bytestream.ReadRequest = google.bytestream.ReadRequest.decode(request, decode_options()) catch { _ => fail malformed_request() }
+    let digest: Digest = parse_resource_name(decoded.resource_name)?
+    let (start, end): (u64, u64) = read_range(digest.size, decoded.read_offset, decoded.read_limit)?
+    if digest.is_empty() {
+        return
+    }
+    let path: str = locate_blob(engine, digest, end - start, false)?
+    let file: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { error => fail grpc.Status.internal("cannot read ${error.path}: ${std.text.show(error.kind)}") }
+    defer std.sys.Fs.close(move file) ?? ()
+    let position: u64 = start
+    while position < end {
+        let part: std.bytes.Bytes = std.bytes.Bytes.new()
+        let wanted: u64 = std.num.min<u64>(READ_PART_BYTES, end - position)
+        let part_size: u64 = std.sys.Fs.read_at(file, position, wanted, mut part) catch { error => fail grpc.Status.internal("cannot read ${error.path}: ${std.text.show(error.kind)}") }
+        if part_size == 0 {
+            fail grpc.Status.out_of_range("blob ${digest.hash} is shorter than ${digest.size} bytes")
+        }
+        let reply: Vec<u8> = google.bytestream.ReadResponse.encode(google.bytestream.ReadResponse { data: part.into_vec() })
+        connection.send_reply(reply.view_of())?
+        position += part_size
+    }
+}
+
+/// Writes one blob to disk as its parts arrive.
+priv fn stream_blob_from_client(engine: Engine, mut connection: Connection, move first_request: Vec<u8>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { PeerGone, grpc.Status } {
+    let part: google.bytestream.WriteRequest = decode_write(first_request)?
+    let resource_name: str = part.resource_name.clone()
+    let digest: Digest = parse_resource_name(resource_name)?
+    let upload: BlobUpload = engine.begin_upload(digest) catch { error => fail upload_status(error) }
+    let failure: Option<grpc.Status> = .None
+    let disconnected: bool = false
+    loop {
+        if part.write_offset != upload.written().to_i64() {
+            failure = .Some(grpc.Status.invalid_argument("expected write_offset ${upload.written()}, got ${part.write_offset}"))
+            break
+        }
+        if (try upload.append(part.data.view_of())) is .Err(error) {
+            failure = .Some(upload_status(error))
+            break
+        }
+        if part.finish_write {
+            break
+        }
+        let next_message: Option<Vec<u8>> = connection.next_request() catch {
+            PeerGone {} => {
+                disconnected = true
+                break
+            },
+            status => {
+                failure = .Some(status)
+                break
+            },
+        }
+        let .Some(bytes) = move next_message else {
+            failure = .Some(grpc.Status.invalid_argument("the upload ended without finish_write"))
+            break
+        }
+        let .Ok(next_part) = (try decode_write(bytes)) else {
+            failure = .Some(malformed_request())
+            break
+        }
+        part = next_part
+        if !part.resource_name.is_empty() && part.resource_name != resource_name {
+            failure = .Some(grpc.Status.invalid_argument("the resource name changed during the upload"))
+            break
+        }
+    }
+    if disconnected {
+        BlobUpload.discard(move upload)
+        fail PeerGone {}
+    }
+    if failure is .Some(status) {
+        BlobUpload.discard(move upload)
+        fail status
+    }
+    engine.finish_upload(move upload) catch { error => fail upload_status(error) }
+    google.bytestream.WriteResponse.encode(google.bytestream.WriteResponse { committed_size: digest.size.to_i64() })
+}
+
+priv fn decode_write(request: Vec<u8>) -> google.bytestream.WriteRequest fails { grpc.Status } {
+    google.bytestream.WriteRequest.decode(request.view_of(), decode_options()) catch { _ => fail malformed_request() }
+}
+
+/// Reads the digest from `[instance/]blobs/{hash}/{size}` or `[instance/]uploads/{id}/blobs/{hash}/{size}`.
+pub fn parse_resource_name(resource_name: str) -> Digest fails { grpc.Status } {
+    let parts: Vec<str> = resource_name.split("/")
+    let count: u64 = parts.len()
+    if count < 3 || parts[count - 3] != "blobs" {
+        fail grpc.Status.invalid_argument("unsupported resource name ${resource_name}")
+    }
+    let size: i64 = std.num.parse_i64(parts[count - 1]) ?? fail grpc.Status.invalid_argument("bad blob size in ${resource_name}")
+    Digest.parse(parts[count - 2], size) catch { InvalidDigest {} => fail grpc.Status.invalid_argument("bad digest in ${resource_name}") }
+}
+
+/// Returns the start and end of the requested bytes. A limit of zero means no limit.
+pub fn read_range(size: u64, offset: i64, limit: i64) -> (u64, u64) fails { grpc.Status } {
+    if offset < 0 || offset.to_u64() > size || limit < 0 {
+        fail grpc.Status.out_of_range("cannot read ${limit} bytes at ${offset} of ${size}")
+    }
+    let start: u64 = offset.to_u64()
+    if limit == 0 { (start, size) } else { (start, std.num.min<u64>(size, start + limit.to_u64())) }
+}
+
+priv fn read_batch_item(engine: Engine, digest: Option<build.bazel.remote.execution.v2.Digest>, mut prefetched: PrefetchOutcome) -> Vec<u8>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { grpc.Status } {
+    let parsed: Digest = parse_digest(digest)?
+    if parsed.is_empty() {
+        return []
+    }
+    if prefetched.errors.get_view(parsed) is .Some(error) {
+        fail read_status("blob ${parsed.hash}", error.clone())
+    }
+    let from_network: bool = prefetched.fetched.remove(parsed)
+    let path: str = locate_blob(engine, parsed, parsed.size, from_network)?
+    std.sys.Fs.read(path) catch { error => fail grpc.Status.internal("cannot read ${error.path}: ${std.text.show(error.kind)}") }
+}
+
+/// A failed download is not reported as a missing blob, because clients repeat the call only if it may still succeed.
+priv fn locate_blob(engine: Engine, digest: Digest, read_size: u64, from_network: bool) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { grpc.Status } {
+    let found: Option<str> = try {
+        if from_network {
+            engine.locate_blob_counted(digest, read_size, true)?
+        } else {
+            engine.locate_blob(digest, read_size)?
+        }
+    } catch { error => fail read_status("blob ${digest.hash}", error) }
+    found ?? fail grpc.Status.not_found("no blob ${digest.hash}")
+}
+
+priv fn read_status(target: str, error: ReadError) -> grpc.Status {
+    match error {
+        ReadError.Unavailable { reason } => grpc.Status.unavailable("cannot validate or download ${target}: ${reason}"),
+        ReadError.Disk { reason } => grpc.Status.internal("cannot read or store ${target}: ${reason}"),
+    }
+}
+
+priv fn store_blob(engine: Engine, digest: Option<build.bazel.remote.execution.v2.Digest>, bytes: [u8]) needs { std.sys.Fs } fails { grpc.Status } {
+    let parsed: Digest = parse_digest(digest)?
+    if parsed.is_empty() {
+        if !bytes.is_empty() {
+            fail grpc.Status.invalid_argument("the bytes do not match the declared digest")
+        }
+        return
+    }
+    let upload: BlobUpload = engine.begin_upload(parsed) catch { error => fail upload_status(error) }
+    if (try upload.append(bytes)) is .Err(error) {
+        BlobUpload.discard(move upload)
+        fail upload_status(error)
+    }
+    engine.finish_upload(move upload) catch { error => fail upload_status(error) }
+}
+
+priv fn parse_digest(digest: Option<build.bazel.remote.execution.v2.Digest>) -> Digest fails { grpc.Status } {
+    let .Some(received) = digest else { fail malformed_request() }
+    Digest.parse(received.hash, received.size_bytes) catch { InvalidDigest {} => fail grpc.Status.invalid_argument("bad digest ${received.hash}") }
+}
+
+priv fn decode_options() -> proto.Options {
+    proto.Options { max_message_bytes: MAX_REQUEST_BYTES }
+}
+
+priv fn malformed_request() -> grpc.Status {
+    grpc.Status.invalid_argument("malformed request")
+}
+
+priv fn upload_status(error: UploadError) -> grpc.Status {
+    match error {
+        .DigestMismatch => grpc.Status.invalid_argument("the bytes do not match the declared digest"),
+        .Disk { reason } => grpc.Status.internal("cannot store the blob: ${reason}"),
+    }
+}
+
+/// Describes the outcome of one item of a batch.
+priv fn item_status<T>(outcome: Result<T, grpc.Status>) -> google.rpc.Status {
+    match outcome {
+        .Ok(_) => google.rpc.Status {},
+        .Err(status) => google.rpc.Status { code: status.code.to_u8().to_i32(), message: status.message.clone() },
+    }
+}

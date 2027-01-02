@@ -1,0 +1,21 @@
+// Rules for the end-to-end test. Their outputs differ on every run, so equal outputs prove a cache hit.
+
+rule generated(
+    is_directory: bool = false,
+    script: File = "generate.py",
+    size_bytes: int = 16,
+) {
+    let args = if is_directory {
+        ["dir", "$(out)"]
+    } else {
+        ["file", "$(out)", "$size_bytes"]
+    }
+    return ctx.actions.run(
+        runtime: ["shell"],
+        cmd: ["python3", script] + args,
+        env: { PATH: "/usr/bin:/bin" },
+        category: "generate",
+        out: "out",
+        is_dir: is_directory,
+    )
+}

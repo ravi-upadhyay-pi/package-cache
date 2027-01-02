@@ -1,0 +1,366 @@
+/// An in-process fake of the GitHub Actions cache (v2) and the Azure blob store behind it.
+namespace fake_gha
+
+/// The only bearer token the fake accepts.
+pub const RUNTIME_TOKEN: str = "test-runtime-token"
+
+/// Part of every signed URL's query. Must never show up in an error.
+pub const URL_SECRET: str = "secret-sas-token"
+
+priv const SERVICE_ROUTE: u32 = 1u32
+priv const BLOB_WRITE_ROUTE: u32 = 2u32
+priv const BLOB_READ_ROUTE: u32 = 3u32
+
+/// Which kind of request [[FakeGha.fail_next]] affects.
+@derive(Copy, std.Eq)
+pub enum Target { Service, BlobRead }
+
+/// Requests the fake has received, including those it failed on purpose.
+@derive(Copy, std.Eq, std.Show)
+pub struct Traffic {
+    pub service_calls: u64 = 0
+    pub blob_reads: u64 = 0
+    pub blob_writes: u64 = 0
+}
+
+priv struct Entry {
+    priv key: str
+    priv version: str
+    priv bytes: Vec<u8> = []
+    priv blocks: Map<str, Vec<u8>> = Map.new()
+    /// Only finalized entries can be found.
+    priv finalized: bool = false
+    priv deleted: bool = false
+}
+
+priv struct Failure {
+    priv target: Target
+    priv status: u16
+    priv remaining: u64
+}
+
+priv struct FakeState {
+    priv base_url: str = ""
+    /// In the order of their reservation. The position is the blob's name.
+    priv entries: Vec<Entry> = []
+    priv traffic: Traffic = Traffic {}
+    priv failure: Option<Failure> = .None
+    /// Signed download URLs from earlier generations are expired.
+    priv url_generation: u64 = 0
+    priv lookup_delay_ms: i64 = 0
+}
+
+@derive(std.Json)
+priv struct ServiceRequest {
+    key: str,
+    version: str,
+    restore_keys: Vec<str> = [],
+    size_bytes: str = "",
+}
+
+@derive(std.Json)
+priv struct ServiceReply {
+    ok: bool,
+    signed_download_url: str = "",
+    signed_upload_url: str = "",
+    message: str = "",
+}
+
+pub shareable service FakeGha {
+    /// Answers the next `count` requests to `target` with `status` and `Retry-After: 0`.
+    fn fail_next(target: Target, status: u16, count: u64)
+    /// Makes every signed download URL handed out so far answer with 403.
+    fn expire_urls()
+    /// Removes the entry `key`, as GitHub does when it needs space.
+    fn delete_entry(key: str)
+    /// Claims `key` without uploading anything.
+    fn reserve_entry(key: str, version: str)
+    fn delay_lookups(delay_ms: i64)
+    fn traffic() -> Traffic
+    /// Keys of all entries that can be found, oldest first.
+    fn keys() -> Vec<str>
+    fn start(base_url: str)
+    fn lookup_delay_ms() -> i64
+    fn call_service(method: str, authorized: bool, body: [u8]) -> http.Response
+    fn write_blob(name: str, query: str, is_block_blob: bool, body: [u8]) -> http.Response
+    fn read_blob(name: str, query: str, range: Option<str>) -> http.Response
+}
+
+pub layer InMemory: FakeGha {
+    let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new<FakeState>(FakeState {})
+
+    fn fail_next(target: Target, status: u16, count: u64) {
+        state.with { mut fake => fake.failure = .Some(Failure { target, status, remaining: count }) }
+    }
+
+    fn expire_urls() {
+        state.with { mut fake => fake.url_generation += 1 }
+    }
+
+    fn delete_entry(key: str) {
+        state.with { mut fake =>
+            for position in 0..fake.entries.len() {
+                if fake.entries[position].key == key { fake.entries[position].deleted = true }
+            }
+        }
+    }
+
+    fn reserve_entry(key: str, version: str) {
+        state.with { mut fake => fake.entries.push(Entry { key: key.clone(), version: version.clone() }) }
+    }
+
+    fn delay_lookups(delay_ms: i64) {
+        state.with { mut fake => fake.lookup_delay_ms = delay_ms }
+    }
+
+    fn traffic() -> Traffic {
+        state.with { fake => fake.traffic }
+    }
+
+    fn keys() -> Vec<str> {
+        state.with { fake => [entry.key.clone() for entry in fake.entries if entry.finalized && !entry.deleted] }
+    }
+
+    fn start(base_url: str) {
+        state.with { mut fake => fake.base_url = base_url.clone() }
+    }
+
+    fn lookup_delay_ms() -> i64 {
+        state.with { fake => fake.lookup_delay_ms }
+    }
+
+    fn call_service(method: str, authorized: bool, body: [u8]) -> http.Response {
+        state.with { mut fake =>
+            fake.traffic.service_calls += 1
+            if fake.take_failure(.Service) is .Some(response) { return response }
+            if !authorized { return http.Response.status(401u16) }
+            let text: str = (try std.text.from_utf8_slice(body)).ok() ?? ""
+            let .Ok(request) = (try std.json.decode<ServiceRequest>(text)) else { return http.Response.status(400u16) }
+            if method == "GetCacheEntryDownloadURL" { return fake.look_up(request) }
+            if method == "CreateCacheEntry" { return fake.reserve(request) }
+            if method == "FinalizeCacheEntryUpload" { return fake.finalize(request) }
+            http.Response.text(404u16, "bad_route")
+        }
+    }
+
+    fn write_blob(name: str, query: str, is_block_blob: bool, body: [u8]) -> http.Response {
+        state.with { mut fake =>
+            fake.traffic.blob_writes += 1
+            let position: u64 = std.num.parse_u64(name) ?? return http.Response.status(400u16)
+            if query.contains("comp=blocklist") {
+                fake.entries[position].bytes = join_blocks(fake.entries[position], body)
+                return http.Response.empty(201u16)
+            }
+            if query.contains("blockid=") {
+                let _ = fake.entries[position].blocks.insert(query.split("blockid=")[1].clone(), body.to_vec())
+                return http.Response.empty(201u16)
+            }
+            if !is_block_blob { return http.Response.status(400u16) }
+            fake.entries[position].bytes = body.to_vec()
+            http.Response.empty(201u16)
+        }
+    }
+
+    fn read_blob(name: str, query: str, range: Option<str>) -> http.Response {
+        state.with { mut fake =>
+            fake.traffic.blob_reads += 1
+            if fake.take_failure(.BlobRead) is .Some(response) { return response }
+            if !query.contains("generation=${fake.url_generation}&") { return http.Response.status(403u16) }
+            let position: u64 = std.num.parse_u64(name) ?? return http.Response.status(400u16)
+            if fake.entries[position].deleted { return http.Response.status(404u16) }
+            let .Some(range_text) = range else { return http.Response.bytes(200u16, fake.entries[position].bytes.clone()) }
+            let .Some((start, end)) = parse_range(range_text, fake.entries[position].bytes.len()) else { return http.Response.status(416u16) }
+            http.Response.bytes(206u16, fake.entries[position].bytes.slice(start, end))
+        }
+    }
+}
+
+/// Serves a [[FakeGha]] on a free local port while `body` runs with its base URL.
+@inline
+pub fn with_server(body: str -> () fails E) needs { FakeGha, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails E {
+    let ready: std.sync.Channel<(u16, http.ServerHandle)> = std.sync.Channel.new(1)
+    defer close_channel(move ready)
+    let ready_sender: std.sync.Sink<(u16, http.ServerHandle)> = ready.sink()
+    defer std.sync.Sink.release(move ready_sender)
+    scope {
+        let server = fork {
+            let sender = std.sync.Sink.share(ready_sender)
+            defer std.sync.Sink.release(move sender)
+            serve(sender)
+        }
+        errdefer std.tasks.Task.cancel(move server)
+        match move (try ready.recv()) {
+            .Ok((port, stop)) => {
+                defer http.ServerHandle.release(move stop)
+                defer stop.shutdown()
+                let base_url: str = "http://127.0.0.1:${port}"
+                FakeGha.start(base_url)
+                body(base_url)?
+            },
+            .Err(_) => assert false,
+        }
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+/// Settings that let `http.Client.Reactor` talk to the fake.
+pub fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+priv fn serve(sender: std.sync.Sink<(u16, http.ServerHandle)>) needs { FakeGha, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    provide { http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None, FakeExchange } {
+        let bound = try http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0u16, config: http.Config {}, drain_ms: 500u64 })
+        match move bound {
+            .Ok((server, handle)) => {
+                let sent = sender.send((server.port(), handle.share()))
+                match move sent {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => release_item(move item),
+                }
+                let _: Option<()> = try server.run()
+                http.ServerHandle.release(move handle)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+priv layer FakeExchange: http.Exchange needs { FakeGha, std.sys.Clock } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        let buffered: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: .Some(32 * 1024 * 1024) }
+        builder.add_with_plan(.Post, "/twirp/github.actions.results.api.v1.CacheService/{method}", SERVICE_ROUTE, buffered)?
+        builder.add_with_plan(.Put, "/blob/{name}", BLOB_WRITE_ROUTE, buffered)?
+        builder.add_with_plan(.Get, "/blob/{name}", BLOB_READ_ROUTE, http.BodyPlan.Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut request: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let name: str = request.param(0) ?? ""
+        let query: str = (try std.text.from_utf8_slice(request.query())).ok() ?? ""
+        if meta.route_id == SERVICE_ROUTE {
+            if name == "GetCacheEntryDownloadURL" { std.time.sleep(std.time.millis(FakeGha.lookup_delay_ms())) }
+            let authorized: bool = request.header("Authorization") == .Some("Bearer ${RUNTIME_TOKEN}")
+            return .Reply(FakeGha.call_service(name, authorized, request.body_bytes()))
+        }
+        if meta.route_id == BLOB_WRITE_ROUTE {
+            let is_block_blob: bool = request.header("x-ms-blob-type") == .Some("BlockBlob")
+            return .Reply(FakeGha.write_blob(name, query, is_block_blob, request.body_bytes()))
+        }
+        .Reply(FakeGha.read_blob(name, query, request.header("Range")))
+    }
+}
+
+priv fn FakeState.take_failure(mut fake: FakeState, target: Target) -> Option<http.Response> {
+    let .Some(failure) = fake.failure.clone() else { return .None }
+    if failure.target != target || failure.remaining == 0 { return .None }
+    fake.failure = .Some(Failure { target, status: failure.status, remaining: failure.remaining - 1 })
+    .Some(http.Response.status(failure.status).with_header("Retry-After", "0"))
+}
+
+priv fn FakeState.look_up(fake: FakeState, request: ServiceRequest) -> http.Response {
+    let found: Option<u64> = fake.find_newest(request.version, { entry => entry.key == request.key })
+    for prefix in request.restore_keys {
+        if found is .None {
+            found = fake.find_newest(request.version, { entry => entry.key.starts_with(prefix) })
+        }
+    }
+    let .Some(position) = found else { return http.Response.json(200u16, ServiceReply { ok: false }) }
+    let url: str = "${fake.base_url}/blob/${position}?generation=${fake.url_generation}&sig=${URL_SECRET}"
+    http.Response.json(200u16, ServiceReply { ok: true, signed_download_url: url })
+}
+
+priv fn FakeState.find_newest(fake: FakeState, version: str, matches: Entry -> bool) -> Option<u64> {
+    let position: u64 = fake.entries.len()
+    while position > 0 {
+        position -= 1
+        let entry: Entry = fake.entries[position]
+        if entry.finalized && !entry.deleted && entry.version == version && matches(entry) { return .Some(position) }
+    }
+    .None
+}
+
+priv fn FakeState.reserve(mut fake: FakeState, request: ServiceRequest) -> http.Response {
+    for entry in fake.entries {
+        if entry.key == request.key && entry.version == request.version && !entry.deleted {
+            return http.Response.json(409u16, ServiceReply { ok: false, message: "cache entry already exists" })
+        }
+    }
+    let url: str = "${fake.base_url}/blob/${fake.entries.len()}?sig=${URL_SECRET}"
+    fake.entries.push(Entry { key: request.key.clone(), version: request.version.clone() })
+    http.Response.json(200u16, ServiceReply { ok: true, signed_upload_url: url })
+}
+
+priv fn FakeState.finalize(mut fake: FakeState, request: ServiceRequest) -> http.Response {
+    for position in 0..fake.entries.len() {
+        let entry: Entry = fake.entries[position]
+        if entry.key == request.key && entry.version == request.version && "${entry.bytes.len()}" == request.size_bytes {
+            fake.entries[position].finalized = true
+            return http.Response.json(200u16, ServiceReply { ok: true })
+        }
+    }
+    http.Response.json(200u16, ServiceReply { ok: false, message: "no upload of that size" })
+}
+
+/// Joins the uploaded blocks in the order of `block_list`, not in the order of their upload.
+priv fn join_blocks(entry: Entry, block_list: [u8]) -> Vec<u8> {
+    let text: str = (try std.text.from_utf8_slice(block_list)).ok() ?? ""
+    let joined: Vec<u8> = []
+    for part in text.split("<Latest>") {
+        if entry.blocks.get_view(part.split("</Latest>")[0]) is .Some(block) {
+            for byte in block.view_of() { joined.push(byte) }
+        }
+    }
+    joined
+}
+
+/// Parses `bytes=first-last` into a half-open range, or returns `None` if it does not fit `size`.
+priv fn parse_range(text: str, size: u64) -> Option<(u64, u64)> {
+    let bounds: Vec<str> = text.replace("bytes=", "").split("-")
+    if bounds.len() != 2 { return .None }
+    let first: u64 = std.num.parse_u64(bounds[0]) ?? return .None
+    let last: u64 = std.num.parse_u64(bounds[1]) ?? return .None
+    if first > last || last >= size { return .None }
+    .Some((first, last + 1))
+}
+
+/// Closes `ready`, releasing a stop handle that nobody received.
+priv fn close_channel(move ready: std.sync.Channel<(u16, http.ServerHandle)>) {
+    std.sync.Channel.close_drain(move ready) { move item => release_item(move item) }
+}
+
+priv fn release_item(move item: (u16, http.ServerHandle)) {
+    let (_, handle) = move item
+    http.ServerHandle.release(move handle)
+}
+
+/// An `http.Client` that holds every `open` call until released and replies with `reply`.
+pub layer GatedClient(
+    cap: http.BodyMintCap,
+    reply: str,
+    move counts: std.sync.Shared<std.sync.Mutex<(u64, u64)>>,
+    move entered: std.sync.Shared<std.sync.Semaphore>,
+    move release: std.sync.Shared<std.sync.Semaphore>,
+): http.Client {
+    fn open(_req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex(counts, { mut pair =>
+            pair.0 += 1
+            pair.1 = std.num.max<u64>(pair.1, pair.0)
+        })
+        std.sync.Shared.with(entered, { sem => sem.release(1) })
+        std.sync.Shared.with(release, { sem => sem.acquire(1) })
+        std.sync.Shared.with_mutex(counts, { mut pair => pair.0 -= 1 })
+        http.OpenedResponse.new(200u16, http.ClientHeaders.new(), http.BodyHandle.mint(cap, 0u32, 0u32))
+    }
+
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.ClientBodyChunk { data: std.bytes.of_str(reply), done: true }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        []
+    }
+}

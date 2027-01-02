@@ -1,0 +1,9 @@
+name: Run with cache credentials
+description: Runs a Node script with the environment variables that give access to the GitHub Actions cache.
+inputs:
+  args:
+    description: JSON array of arguments passed directly to Node.
+    required: true
+runs:
+  using: node24
+  main: run.cjs

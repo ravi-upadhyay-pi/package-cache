@@ -1,0 +1,60 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: release-${{ github.ref }}
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        # The Linux binaries need at least the glibc of the machine that builds them, so its version is fixed.
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x64 }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { runner: macos-15, platform: darwin-arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
+        with:
+          cache-key-prefix: weld-reapi-cache-release
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+      - run: weld build --out "${{ runner.temp }}/reapi-cache" //package_cache:package_cache
+      - run: |
+          "${{ runner.temp }}/reapi-cache" --help
+      - run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const zlib = require("node:zlib");
+            const bin = path.join(process.env.RUNNER_TEMP, "reapi-cache");
+            const gz = path.join(process.env.RUNNER_TEMP, "reapi-cache-${{ matrix.platform }}.gz");
+            fs.writeFileSync(gz, zlib.gzipSync(fs.readFileSync(bin), { level: 9 }));
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reapi-cache-${{ matrix.platform }}
+          path: ${{ runner.temp }}/reapi-cache-${{ matrix.platform }}.gz
+          if-no-files-found: error
+  # A manual run on another branch only builds.
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: reapi-cache-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - run: node release/publish.mjs "${{ runner.temp }}/dist"
+        env:
+          GH_TOKEN: ${{ github.token }}

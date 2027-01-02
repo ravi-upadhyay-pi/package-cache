@@ -1,0 +1,499 @@
+/// Tests for the replies to unary calls and for resource names.
+namespace package_cache
+
+test "getCapabilities_describesCacheOnlyServer" {
+    // Act: ask for the capabilities.
+    let reply: build.bazel.remote.execution.v2.ServerCapabilities =
+        build.bazel.remote.execution.v2.ServerCapabilities.decode(get_capabilities(true).view_of(), proto.Options.standard())?
+
+    // Assert: SHA-256 caching with small batches, and no execution.
+    assert reply.execution_capabilities.is_none()
+    let .Some(cache) = reply.cache_capabilities else { assert false; return }
+    assert cache.digest_functions == [build.bazel.remote.execution.v2.DigestFunction_Value.Sha256]
+    assert cache.supported_compressors == [build.bazel.remote.execution.v2.Compressor_Value.Identity]
+    assert cache.max_batch_total_size_bytes == 2_097_152
+    assert (cache.action_cache_update_capabilities ?? build.bazel.remote.execution.v2.ActionCacheUpdateCapabilities {}).update_enabled
+}
+
+test "updateActionResult_thenGet_returnsSameResult" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a result with an exit code.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let action: build.bazel.remote.execution.v2.Digest = to_proto(digest_of(b"action"))
+        let result: build.bazel.remote.execution.v2.ActionResult = build.bazel.remote.execution.v2.ActionResult { exit_code: 3 }
+        let update: Vec<u8> = build.bazel.remote.execution.v2.UpdateActionResultRequest.encode(
+            build.bazel.remote.execution.v2.UpdateActionResultRequest { action_digest: .Some(action.clone()), action_result: .Some(result) },
+        )
+
+        // Act: save it, then read it back.
+        let _ = update_action_result(engine, update.view_of())?
+        let get: Vec<u8> = build.bazel.remote.execution.v2.GetActionResultRequest.encode(
+            build.bazel.remote.execution.v2.GetActionResultRequest { action_digest: .Some(action) },
+        )
+        let reply: Vec<u8> = get_action_result(engine, get.view_of())?
+
+        // Assert: the exit code survived.
+        assert build.bazel.remote.execution.v2.ActionResult.decode(reply.view_of(), proto.Options.standard())?.exit_code == 3
+    }
+}
+
+test "getActionResult_unknownAction_failsNotFound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: an empty cache.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let request: Vec<u8> = build.bazel.remote.execution.v2.GetActionResultRequest.encode(
+            build.bazel.remote.execution.v2.GetActionResultRequest { action_digest: .Some(to_proto(digest_of(b"action"))) },
+        )
+
+        // Act: look up an action.
+        let reply: Result<Vec<u8>, grpc.Status> = try get_action_result(engine, request.view_of())
+
+        // Assert: the client sees a miss.
+        let .Err(status) = reply else { assert false; return }
+        assert status.code is .NotFound
+    }
+}
+
+test "findMissingBlobs_mixedDigests_returnsOnlyUnknownOnes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a stored blob, the empty blob and an unknown one.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let stored: Digest = upload_blob(engine, b"stored")?
+        let unknown: Digest = digest_of(b"unknown")
+        let request: Vec<u8> = build.bazel.remote.execution.v2.FindMissingBlobsRequest.encode(
+            build.bazel.remote.execution.v2.FindMissingBlobsRequest { blob_digests: [to_proto(stored), to_proto(digest_of(b"")), to_proto(unknown)] },
+        )
+
+        // Act: ask which are missing.
+        let reply: Vec<u8> = find_missing_blobs(engine, request.view_of())?
+
+        // Assert: only the unknown one is.
+        let missing: Vec<build.bazel.remote.execution.v2.Digest> =
+            build.bazel.remote.execution.v2.FindMissingBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.missing_blob_digests
+        assert missing.len() == 1
+        assert missing[0].hash == unknown.hash
+    }
+}
+
+test "batchUpdateBlobs_oneWrongDigest_storesTheOther" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a correct item and one whose bytes do not match its digest.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let good: Digest = digest_of(b"good")
+        let bad: Digest = digest_of(b"fine")
+        let request: Vec<u8> = build.bazel.remote.execution.v2.BatchUpdateBlobsRequest.encode(build.bazel.remote.execution.v2.BatchUpdateBlobsRequest {
+            requests: [
+                build.bazel.remote.execution.v2.BatchUpdateBlobsRequest_Request { digest: .Some(to_proto(good)), data: b"good" },
+                build.bazel.remote.execution.v2.BatchUpdateBlobsRequest_Request { digest: .Some(to_proto(bad)), data: b"evil" },
+            ],
+        })
+
+        // Act: upload both.
+        let reply: Vec<u8> = batch_update_blobs(engine, request.view_of())?
+
+        // Assert: each item has its own status, and only the correct blob exists.
+        let responses: Vec<build.bazel.remote.execution.v2.BatchUpdateBlobsResponse_Response> =
+            build.bazel.remote.execution.v2.BatchUpdateBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+        assert (responses[0].status ?? google.rpc.Status {}).code == 0
+        assert (responses[1].status ?? google.rpc.Status {}).code == grpc.Code.InvalidArgument.to_u8().to_i32()
+        assert has_blob(engine, good)
+        assert !has_blob(engine, bad)
+    }
+}
+
+test "batchReadBlobs_oneMissing_returnsDataAndItemStatus" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a stored blob, the empty blob and an unknown one.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let stored: Digest = upload_blob(engine, b"stored")?
+        let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+            build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(stored), to_proto(digest_of(b"")), to_proto(digest_of(b"unknown"))] },
+        )
+
+        // Act: read all three.
+        let reply: Vec<u8> = batch_read_blobs(engine, request.view_of())?
+
+        // Assert: the call succeeds and only the unknown blob is reported missing.
+        let responses: Vec<build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response> =
+            build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+        assert [(response.status ?? google.rpc.Status {}).code for response in responses] == [0, 0, grpc.Code.NotFound.to_u8().to_i32()]
+        assert responses[0].data == b"stored"
+        assert responses[1].data.is_empty()
+    }
+}
+
+test "parseResourceName_readAndUploadNames_returnsDigest" {
+    // Arrange: every supported form of the name.
+    let digest: Digest = digest_of(b"blob")
+    let blob: str = "blobs/${digest.hash}/4"
+    let names: Vec<str> = [blob, "instance/$blob", "uploads/some-id/$blob", "a/b/uploads/some-id/$blob"]
+
+    // Act and assert: all of them name the same blob.
+    for name in names {
+        assert parse_resource_name(name)? == digest
+    }
+}
+
+test "parseResourceName_unsupportedName_failsInvalidArgument" {
+    // Arrange: compressed, truncated and malformed names.
+    let names: Vec<str> = ["compressed-blobs/zstd/$EMPTY_BLOB_HASH/0", "blobs/$EMPTY_BLOB_HASH", "blobs/xyz/4", "blobs/$EMPTY_BLOB_HASH/four", ""]
+
+    // Act and assert: all of them are refused.
+    for name in names {
+        let .Err(status) = (try parse_resource_name(name)) else { assert false; return }
+        assert status.code is .InvalidArgument
+    }
+}
+
+test "readRange_offsetAndLimit_staysInsideBlob" {
+    // Act and assert: a zero limit means the rest, and a large one is cut off.
+    assert read_range(10, 0, 0)? == (0, 10)
+    assert read_range(10, 4, 3)? == (4, 7)
+    assert read_range(10, 4, 100)? == (4, 10)
+    assert read_range(10, 10, 0)? == (10, 10)
+    assert (try read_range(10, 11, 0)).is_err()
+    assert (try read_range(10, -1, 0)).is_err()
+    assert (try read_range(10, 0, -1)).is_err()
+}
+
+test "getActionResult_storeUnavailable_failsUnavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved action whose pack lookup fails with 503.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.GetActionResultRequest.encode(
+                build.bazel.remote.execution.v2.GetActionResultRequest { action_digest: .Some(to_proto(built.file_action)) },
+            )
+
+            // Act: ask for the action result.
+            let reply: Result<Vec<u8>, grpc.Status> = try get_action_result(second, request.view_of())
+
+            // Assert: transient failures are reported as UNAVAILABLE, never NOT_FOUND.
+            let .Err(status) = reply else { assert false; return }
+            assert status.code is .Unavailable
+        })
+    }
+}
+
+test "findMissingBlobs_storeUnavailable_failsUnavailable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved blob whose pack lookup fails with 503.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let second: Engine = Engine.open_remote_with_options("${directory.path()}/second", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move second)
+            fake_gha.FakeGha.fail_next(.Service, 503u16, 4)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.FindMissingBlobsRequest.encode(
+                build.bazel.remote.execution.v2.FindMissingBlobsRequest { blob_digests: [to_proto(built.blobs[0])] },
+            )
+
+            // Act: ask which blobs are missing.
+            let reply: Result<Vec<u8>, grpc.Status> = try find_missing_blobs(second, request.view_of())
+
+            // Assert: transient failures are reported as UNAVAILABLE.
+            let .Err(status) = reply else { assert false; return }
+            assert status.code is .Unavailable
+        })
+    }
+}
+
+test "batchReadBlobs_contiguousChunksInSamePack_coalescesRangeRequest" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: one remote pack containing two contiguous compressed chunks with one blob each.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let first_bytes: Vec<u8> = b"first-chunk-blob"
+            let second_bytes: Vec<u8> = b"second-chunk-blob"
+            let first_digest: Digest = digest_of(first_bytes.view_of())
+            let second_digest: Digest = digest_of(second_bytes.view_of())
+            let frame_one: Vec<u8> = compress_chunk(first_bytes.view_of())
+            let frame_two: Vec<u8> = compress_chunk(second_bytes.view_of())
+            let pack_bytes: Vec<u8> = frame_one.clone()
+            pack_bytes.append_copy(frame_two)
+            let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(pack_bytes.view_of())) }
+            assert store.put_pack(pack_id, pack_bytes.view_of())?
+            let index: Index = Index {}
+            index.add_pack(UploadedPack {
+                pack_id,
+                size_bytes: pack_bytes.len(),
+                chunks: [
+                    PackedChunk { offset: 0, length: frame_one.len(), uncompressed_len: first_bytes.len(), blobs: [first_digest.clone()] },
+                    PackedChunk { offset: frame_one.len(), length: frame_two.len(), uncompressed_len: second_bytes.len(), blobs: [second_digest.clone()] },
+                ],
+            }, Map.new())
+            store.save_index(index.encode("${directory.path()}/seed")?.view_of())?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move engine)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(first_digest), to_proto(second_digest)] },
+            )
+
+            // Act: read both blobs in one BatchReadBlobs RPC.
+            let reply: Vec<u8> = batch_read_blobs(engine, request.view_of())?
+            let summary: RunSummary = engine.flush()?
+
+            // Assert: both blobs return intact via a single coalesced range request and RPC stats are recorded.
+            let responses: Vec<build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response> =
+                build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+            assert [response.data.clone() for response in responses] == [first_bytes, second_bytes]
+            assert summary.traffic.range_calls == 1
+            assert summary.network_hits == 2 && summary.disk_hits == 0
+            assert summary.batch_read_rpcs == 1 && summary.single_digest_batch_reads == 0
+        })
+    }
+}
+
+priv fn seed_gapped_five_chunk_pack(base_url: str, directory: str) -> Vec<Digest>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { gha_store.StoreError, IndexError } {
+    let store: gha_store.GhaStore = store_at(base_url)
+    defer gha_store.GhaStore.release(move store)
+    let payloads: Vec<Vec<u8>> = [b"chunk-one", b"chunk-two", b"chunk-five"]
+    let digests: Vec<Digest> = [digest_of(payload.view_of()) for payload in payloads]
+    let f1: Vec<u8> = compress_chunk(payloads[0].view_of())
+    let f2: Vec<u8> = compress_chunk(payloads[1].view_of())
+    // Invalid zstd bytes ensure decompressing gap chunks 3 or 4 would corrupt-evict the pack.
+    let f3: Vec<u8> = b"\xff\xffgap-three\xff\xff"
+    let f4: Vec<u8> = b"\xff\xffgap-four\xff\xff"
+    let f5: Vec<u8> = compress_chunk(payloads[2].view_of())
+    let pack_bytes: Vec<u8> = f1.clone()
+    let off2: u64 = pack_bytes.len()
+    pack_bytes.append_copy(f2)
+    let off3: u64 = pack_bytes.len()
+    pack_bytes.append_copy(f3)
+    let off4: u64 = pack_bytes.len()
+    pack_bytes.append_copy(f4)
+    let off5: u64 = pack_bytes.len()
+    pack_bytes.append_copy(f5)
+    let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(pack_bytes.view_of())) }
+    let _ = store.put_pack(pack_id, pack_bytes.view_of())?
+    let index: Index = Index {}
+    index.add_pack(UploadedPack {
+        pack_id,
+        size_bytes: pack_bytes.len(),
+        chunks: [
+            PackedChunk { offset: 0, length: f1.len(), uncompressed_len: payloads[0].len(), blobs: [digests[0].clone()] },
+            PackedChunk { offset: off2, length: f2.len(), uncompressed_len: payloads[1].len(), blobs: [digests[1].clone()] },
+            PackedChunk { offset: off3, length: f3.len(), uncompressed_len: f3.len(), blobs: [digest_of(f3.view_of())] },
+            PackedChunk { offset: off4, length: f4.len(), uncompressed_len: f4.len(), blobs: [digest_of(f4.view_of())] },
+            PackedChunk { offset: off5, length: f5.len(), uncompressed_len: payloads[2].len(), blobs: [digests[2].clone()] },
+        ],
+    }, Map.new())
+    store.save_index(index.encode("${directory}/seed")?.view_of())?
+    digests
+}
+
+test "batchReadBlobs_smallGapBetweenChunks_coalescesAndSkipsGapChunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a pack with requested chunks 1, 2, 5 separated by corrupt gap chunks 3 and 4 under 512 KiB.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let digests: Vec<Digest> = seed_gapped_five_chunk_pack(base_url, directory.path())?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move engine)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(digest) for digest in digests] },
+            )
+
+            // Act: read chunks 1, 2, and 5 in one batch RPC.
+            let reply: Vec<u8> = batch_read_blobs(engine, request.view_of())?
+            let summary: RunSummary = engine.flush()?
+
+            // Assert: one range call served all three chunks without decompressing or evicting on the gap chunks.
+            let responses: Vec<build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response> =
+                build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+            assert [response.data.clone() for response in responses] == [b"chunk-one", b"chunk-two", b"chunk-five"]
+            assert summary.traffic.range_calls == 1 && summary.packs_evicted == 0
+        })
+    }
+}
+
+test "batchReadBlobs_zeroMaxRangeGap_fetchesSeparateRangesAcrossGap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: the same five-chunk pack opened with max_range_gap_bytes = 0 (strictly contiguous only).
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let digests: Vec<Digest> = seed_gapped_five_chunk_pack(base_url, directory.path())?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions { max_range_gap_bytes: 0 })?
+            defer Engine.release(move engine)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(digest) for digest in digests] },
+            )
+
+            // Act: read chunks 1, 2, and 5 in one batch RPC.
+            let reply: Vec<u8> = batch_read_blobs(engine, request.view_of())?
+            let summary: RunSummary = engine.flush()?
+
+            // Assert: chunks 1 and 2 coalesced, and chunk 5 used a second range call.
+            let responses: Vec<build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response> =
+                build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+            assert [response.data.clone() for response in responses] == [b"chunk-one", b"chunk-two", b"chunk-five"]
+            assert summary.traffic.range_calls == 2 && summary.packs_evicted == 0
+        })
+    }
+}
+
+test "batchReadBlobs_wrongSizeWithFailingDigest_returnsNotFoundForWrongSize" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved blob whose download fails with 503, alongside a forged digest with the same hash and wrong size.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let forged: Digest = Digest { hash: built.blobs[0].hash.clone(), size: built.blobs[0].size + 1 }
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move engine)
+            fake_gha.FakeGha.fail_next(.BlobRead, 503u16, 4)
+            let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(built.blobs[0]), to_proto(forged)] },
+            )
+
+            // Act: read both digests in one batch RPC.
+            let reply: Vec<u8> = batch_read_blobs(engine, request.view_of())?
+
+            // Assert: the valid digest reports UNAVAILABLE while the wrong-size digest reports NOT_FOUND.
+            let responses: Vec<build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response> =
+                build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+            assert [(response.status ?? google.rpc.Status {}).code for response in responses] == [
+                grpc.Code.Unavailable.to_u8().to_i32(), grpc.Code.NotFound.to_u8().to_i32(),
+            ]
+        })
+    }
+}
+
+test "batchReadBlobs_duplicateDigest_countsNetworkHitOnce" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: a saved blob requested twice in one batch RPC.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let built: BuildOutputs = save_build(base_url, directory.path())?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions {})?
+            defer Engine.release(move engine)
+            let target: Digest = built.blobs[0].clone()
+            let request: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(target), to_proto(target)] },
+            )
+
+            // Act: read the duplicate digest.
+            let reply: Vec<u8> = batch_read_blobs(engine, request.view_of())?
+            let summary: RunSummary = engine.flush()?
+
+            // Assert: both responses carry the data while network_hits increments only once.
+            let responses: Vec<build.bazel.remote.execution.v2.BatchReadBlobsResponse_Response> =
+                build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+            assert [response.data.clone() for response in responses] == [b"file", b"file"]
+            assert summary.network_hits == 1 && summary.disk_hits == 1 && summary.traffic.range_calls == 1
+        })
+    }
+}
+
+test "batchReadBlobs_overlappingConcurrentRequests_deduplicatesSharedChunk" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(fake_gha.client_config()), fake_gha.InMemory } {
+        fake_gha.with_server({ base_url =>
+            // Arrange: three chunks separated by gaps with max_range_gap_bytes = 0 so each chunk is its own range.
+            let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+            defer std.r#test.TempDir.close(move directory) ?? ()
+            let store: gha_store.GhaStore = store_at(base_url)
+            defer gha_store.GhaStore.release(move store)
+            let payloads: Vec<Vec<u8>> = [b"alpha", b"beta", b"gamma"]
+            let digests: Vec<Digest> = [digest_of(payload.view_of()) for payload in payloads]
+            let frames: Vec<Vec<u8>> = [compress_chunk(payload.view_of()) for payload in payloads]
+            let pack_bytes: Vec<u8> = []
+            let chunks: Vec<PackedChunk> = []
+            for i in 0..3 {
+                if i > 0 {
+                    pack_bytes.push(0u8)
+                }
+                let offset: u64 = pack_bytes.len()
+                pack_bytes.append_copy(frames[i])
+                chunks.push(PackedChunk { offset, length: frames[i].len(), uncompressed_len: payloads[i].len(), blobs: [digests[i].clone()] })
+            }
+            let pack_id: gha_store.PackId = gha_store.PackId { value: std.enc.hex_32(std.crypto.sha256(pack_bytes.view_of())) }
+            assert store.put_pack(pack_id, pack_bytes.view_of())?
+            let index: Index = Index {}
+            index.add_pack(UploadedPack { pack_id, size_bytes: pack_bytes.len(), chunks }, Map.new())
+            store.save_index(index.encode("${directory.path()}/seed")?.view_of())?
+            let engine: Engine = Engine.open_remote_with_options("${directory.path()}/reader", store_at(base_url), false, EngineOptions { max_range_gap_bytes: 0 })?
+            defer Engine.release(move engine)
+            let first_req: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(digests[0]), to_proto(digests[1])] },
+            )
+            let second_req: Vec<u8> = build.bazel.remote.execution.v2.BatchReadBlobsRequest.encode(
+                build.bazel.remote.execution.v2.BatchReadBlobsRequest { digests: [to_proto(digests[1]), to_proto(digests[2])] },
+            )
+
+            // Act: issue overlapping concurrent batch reads across 8 workers.
+            let replies: Vec<Result<Vec<u8>, grpc.Status>> = std.tasks.run_workers(8, { worker: u64 =>
+                try batch_read_blobs(engine, if worker % 2 == 0 { first_req.view_of() } else { second_req.view_of() })
+            })
+            let summary: RunSummary = engine.flush()?
+
+            // Assert: every response succeeded and each of the 3 chunks was downloaded once.
+            for reply in move replies {
+                let bytes: Vec<u8> = reply?
+                let decoded: build.bazel.remote.execution.v2.BatchReadBlobsResponse =
+                    build.bazel.remote.execution.v2.BatchReadBlobsResponse.decode(bytes.view_of(), proto.Options.standard())?
+                assert decoded.responses.len() == 2
+                for item in decoded.responses {
+                    assert (item.status ?? google.rpc.Status {}).code == 0
+                }
+            }
+            assert summary.traffic.range_calls == 3
+        })
+    }
+}
+
+test "batchUpdateBlobs_emptyBlob_shortCircuitsWithoutStaging" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a valid empty blob and non-empty bytes falsely claiming the empty digest.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let empty: Digest = digest_of(b"")
+        let request: Vec<u8> = build.bazel.remote.execution.v2.BatchUpdateBlobsRequest.encode(build.bazel.remote.execution.v2.BatchUpdateBlobsRequest {
+            requests: [
+                build.bazel.remote.execution.v2.BatchUpdateBlobsRequest_Request { digest: .Some(to_proto(empty)), data: b"" },
+                build.bazel.remote.execution.v2.BatchUpdateBlobsRequest_Request { digest: .Some(to_proto(empty)), data: b"x" },
+            ],
+        })
+
+        // Act: send both in one batch update.
+        let reply: Vec<u8> = batch_update_blobs(engine, request.view_of())?
+        let summary: RunSummary = engine.flush()?
+
+        // Assert: empty succeeds without creating staging files, and non-empty bytes fail with InvalidArgument.
+        let responses: Vec<build.bazel.remote.execution.v2.BatchUpdateBlobsResponse_Response> =
+            build.bazel.remote.execution.v2.BatchUpdateBlobsResponse.decode(reply.view_of(), proto.Options.standard())?.responses
+        assert [(response.status ?? google.rpc.Status {}).code for response in responses] == [0, grpc.Code.InvalidArgument.to_u8().to_i32()]
+        assert summary.blobs_stored == 0
+        assert std.sys.Fs.list("${directory.path()}/staging")?.is_empty()
+    }
+}

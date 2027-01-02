@@ -1,0 +1,124 @@
+/// Helpers shared by the tests.
+namespace package_cache
+
+/// Returns the digest that belongs to `bytes`.
+priv fn digest_of(bytes: [u8]) -> Digest {
+    Digest { hash: std.enc.hex_32(std.crypto.sha256(bytes)), size: bytes.len() }
+}
+
+priv fn to_proto(digest: Digest) -> build.bazel.remote.execution.v2.Digest {
+    build.bazel.remote.execution.v2.Digest { hash: digest.hash.clone(), size_bytes: digest.size.to_i64() }
+}
+
+priv fn upload_blob(engine: Engine, bytes: [u8]) -> Digest needs { std.sys.Fs } fails { UploadError } {
+    let digest: Digest = digest_of(bytes)
+    let upload: BlobUpload = engine.begin_upload(digest)?
+    if (try upload.append(bytes)) is .Err(error) {
+        BlobUpload.discard(move upload)
+        fail error
+    }
+    engine.finish_upload(move upload)?
+    digest
+}
+
+/// Returns `size` bytes that differ from one position to the next.
+priv fn patterned_bytes(size: u64) -> Vec<u8> {
+    [((i * 31 + i / 251) % 256).to_u8() for i in 0..size]
+}
+
+priv const REPO_HASH: str = "89abcdef"
+priv const TARGET_DIR: str = "weld-out/gen/01234567/89abcdef"
+
+/// Builds a canonical Weld generated output path for `package_dir`, `target`, and `short_path`.
+priv fn weld_output_path(package_dir: str, target: str, short_path: str) -> str {
+    if package_dir.is_empty() {
+        return "${TARGET_DIR}/0/_root/${target}/${short_path}"
+    }
+    let depth: u64 = package_dir.split("/").len()
+    "${TARGET_DIR}/${depth}/${package_dir}/${target}/${short_path}"
+}
+
+/// Encodes the result of an action with one output file.
+priv fn file_result(path: str, file: Digest) -> Vec<u8> {
+    build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_files: [build.bazel.remote.execution.v2.OutputFile { path: path.clone(), digest: .Some(to_proto(file)) }],
+    })
+}
+
+/// Encodes the result of an action with one output directory.
+priv fn directory_result(path: str, tree: Digest) -> Vec<u8> {
+    build.bazel.remote.execution.v2.ActionResult.encode(build.bazel.remote.execution.v2.ActionResult {
+        output_directories: [build.bazel.remote.execution.v2.OutputDirectory { path: path.clone(), tree_digest: .Some(to_proto(tree)) }],
+    })
+}
+
+/// Encodes a `Tree` with one file at the top and one in a subdirectory.
+priv fn tree_of(top: Digest, nested: Digest) -> Vec<u8> {
+    build.bazel.remote.execution.v2.Tree.encode(build.bazel.remote.execution.v2.Tree {
+        root: .Some(directory_with(top)),
+        children: [directory_with(nested)],
+    })
+}
+
+priv fn directory_with(file: Digest) -> build.bazel.remote.execution.v2.Directory {
+    build.bazel.remote.execution.v2.Directory { files: [build.bazel.remote.execution.v2.FileNode { name: "file", digest: .Some(to_proto(file)) }] }
+}
+
+/// What [[build]] stored.
+priv struct BuildOutputs {
+    priv file_action: Digest
+    priv directory_action: Digest
+    priv tree: Digest
+    /// The blobs of both actions, including the tree.
+    priv blobs: Vec<Digest>
+}
+
+priv fn store_at(base_url: str) -> gha_store.GhaStore {
+    gha_store.GhaStore.new(gha_store.GhaStoreConfig {
+        results_url: base_url.clone(), runtime_token: fake_gha.RUNTIME_TOKEN, key_prefix: "ci", version_salt: "salt", run_id: "42",
+    })
+}
+
+/// Stores the outputs of an action with a file and of one with a directory.
+priv fn build(engine: Engine) -> BuildOutputs needs { std.sys.Fs } fails { UploadError } {
+    let file: Digest = upload_blob(engine, b"file")?
+    let top: Digest = upload_blob(engine, b"top")?
+    let nested: Digest = upload_blob(engine, b"nested")?
+    let tree: Digest = upload_blob(engine, tree_of(top, nested).view_of())?
+    let file_action: Digest = digest_of(b"file action")
+    let directory_action: Digest = digest_of(b"directory action")
+    engine.put_action_result(file_action, file_result(weld_output_path("a", "file", "out"), file))
+    engine.put_action_result(directory_action, directory_result(weld_output_path("b", "directory", "out"), tree))
+    BuildOutputs { file_action, directory_action, tree: tree.clone(), blobs: [file, top, nested, tree] }
+}
+
+priv fn save_build(base_url: str, directory: str) -> BuildOutputs
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, UploadError, FlushError } {
+    let first: Engine = Engine.open_remote_with_options("${directory}/first", store_at(base_url), true, EngineOptions {})?
+    defer Engine.release(move first)
+    let built: BuildOutputs = build(first)?
+    let _ = first.flush()?
+    built
+}
+
+priv fn has_blob(engine: Engine, digest: Digest) -> bool {
+    std.sync.Shared.with_mutex(engine.state, { state =>
+        let fetched: Option<u64> = if state.fetched_blobs.get_view(digest.hash) is .Some(entry) { .Some(entry.size) } else { .None }
+        digest.is_empty() || state.staged_blobs.lookup(digest.hash) == .Some(digest.size) || fetched == .Some(digest.size) || state.index.locate_chunk(digest).is_some()
+    })
+}
+
+priv fn read(engine: Engine, digest: Digest) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ReadError, std.sys.IoError } {
+    let .Some(path) = engine.locate_blob(digest, digest.size)? else { fail ReadError.Unavailable { reason: "blob ${digest.hash} is missing" } }
+    std.sys.Fs.read(path)?
+}
+
+priv fn saved_index(store: gha_store.GhaStore, directory: str) -> Index
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { gha_store.StoreError, IndexError } {
+    let .Some(bytes) = store.load_index()? else { fail IndexError.Database { detail: "no index was saved" } }
+    Index.decode(bytes.view_of(), "${directory}/saved")?
+}
+
+priv fn pack_keys() -> Vec<str> needs { fake_gha.FakeGha } {
+    [key.clone() for key in fake_gha.FakeGha.keys() if key.starts_with("ci-pack-")]
+}

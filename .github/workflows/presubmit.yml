@@ -1,0 +1,63 @@
+name: Presubmit
+permissions:
+  contents: read
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  # Builds, tests and lints on every supported platform, then runs a real Weld build against the server.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+      - run: weld build //...
+      - run: weld test //...
+      - run: |
+          weld build --out "${{ runner.temp }}/reapi-cache" //package_cache:package_cache
+          node e2e/run_e2e.mjs local "${{ runner.temp }}/reapi-cache"
+  # Saves a build in the real GitHub Actions cache. The next job restores it on a new machine.
+  e2e-gha-save:
+    runs-on: ubuntu-latest
+    outputs:
+      key-prefix: pc-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+      - run: |
+          mkdir -p "${{ runner.temp }}/e2e-artifacts"
+          weld build --out "${{ runner.temp }}/e2e-artifacts/package-cache" //package_cache:package_cache
+      - uses: ./e2e/with_gha_env
+        with:
+          args: '["e2e/run_e2e.mjs", "gha-save", "${{ runner.temp }}/e2e-artifacts/package-cache", "pc-e2e-${{ github.run_id }}-${{ github.run_attempt }}", "${{ runner.temp }}/e2e-artifacts/manifest.txt"]'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: ${{ runner.temp }}/e2e-artifacts
+  e2e-gha-restore:
+    needs: [e2e-gha-save]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
+        with:
+          enable-cache: 'false'
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: ${{ runner.temp }}/e2e-artifacts
+      - run: node -e 'require("node:fs").chmodSync(require("node:path").join(process.env.RUNNER_TEMP, "e2e-artifacts/package-cache"), 0o755)'
+      - uses: ./e2e/with_gha_env
+        with:
+          args: '["e2e/run_e2e.mjs", "gha-restore", "${{ runner.temp }}/e2e-artifacts/package-cache", "${{ needs.e2e-gha-save.outputs.key-prefix }}", "${{ runner.temp }}/e2e-artifacts/manifest.txt"]'

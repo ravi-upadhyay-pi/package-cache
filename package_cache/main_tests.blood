@@ -1,0 +1,125 @@
+/// Tests for the settings that the server reads from its environment.
+namespace package_cache
+
+test "readRunId_runAndAttempt_joinsThem" {
+    provide { std.sys.Env.Test } {
+        // Arrange: the second attempt of a run.
+        std.sys.Env.Test.set("GITHUB_RUN_ID", "42")
+        std.sys.Env.Test.set("GITHUB_RUN_ATTEMPT", "2")
+
+        // Act: read the id.
+        let run_id: str = read_run_id(true)?
+
+        // Assert: it differs from that of the first attempt.
+        assert run_id == "42-2"
+    }
+}
+
+test "readRunId_noAttempt_returnsRun" {
+    provide { std.sys.Env.Test } {
+        // Arrange: a run without an attempt.
+        std.sys.Env.Test.set("GITHUB_RUN_ID", "42")
+
+        // Act: read the id.
+        let run_id: str = read_run_id(true)?
+
+        // Assert: it is the id of the run.
+        assert run_id == "42"
+    }
+}
+
+test "readRunId_noRun_failsOnlyIfWritable" {
+    provide { std.sys.Env.Test } {
+        // Act: read the id outside of a workflow, for a job that saves and for one that only reads.
+        let writable: Result<str, StartError> = try read_run_id(true)
+        let read_only: Result<str, StartError> = try read_run_id(false)
+
+        // Assert: only the job that saves needs it.
+        assert writable is .Err(_)
+        assert read_only is .Ok("")
+    }
+}
+
+test "parseMaxRangeGapBytes_zeroAndDefault_returnsBytes" {
+    // Act: parse zero and default KiB values.
+    let zero: u64 = parse_max_range_gap_bytes(0)?
+    let default_value: u64 = parse_max_range_gap_bytes(512)?
+
+    // Assert: values convert directly to bytes.
+    assert zero == 0
+    assert default_value == 512 * 1024
+}
+
+test "parseMaxRangeGapBytes_overflow_fails" {
+    // Arrange: the smallest KiB value that overflows u64 when multiplied by 1024.
+    let too_large: u64 = std.u64.MAX / 1024 + 1
+
+    // Act: parse the overflowing value.
+    let result: Result<u64, StartError> = try parse_max_range_gap_bytes(too_large)
+
+    // Assert: parsing fails cleanly instead of overflowing.
+    assert result is .Err(_)
+}
+
+test "openEngine_maxRangeGapWithoutStore_fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: options specifying --max-range-gap-kib without --store.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let options: StoreOptions = StoreOptions { store: .None, key_prefix: .None, version_salt: .None, writable: false, max_range_gap_kib: .Some(64), pack_validation: .None }
+
+        // Act: try to open the engine.
+        let result: Result<Engine, StartError> = try open_engine(directory.path(), options)
+
+        // Assert: the option is rejected without --store.
+        match move result {
+            .Ok(engine) => {
+                Engine.release(move engine)
+                assert false
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+test "parsePackValidation_defaultAndKnownValues_returnsMode" {
+    // Act: parse omitted, eager, and lazy values.
+    let omitted: PackValidation = parse_pack_validation(.None)?
+    let eager: PackValidation = parse_pack_validation(.Some("eager"))?
+    let lazy: PackValidation = parse_pack_validation(.Some("lazy"))?
+
+    // Assert: default is eager and explicit names map to their modes.
+    assert omitted == .Eager
+    assert eager == .Eager
+    assert lazy == .Lazy
+}
+
+test "parsePackValidation_unknownValue_fails" {
+    // Act: parse an unsupported pack validation value.
+    let result: Result<PackValidation, StartError> = try parse_pack_validation(.Some("optimistic"))
+
+    // Assert: parsing fails with an error naming the flag.
+    let .Err(error) = result else { assert false; return }
+    assert error.reason.contains("--pack-validation")
+}
+
+test "openEngine_packValidationWithoutStore_fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: options specifying --pack-validation without --store.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let options: StoreOptions = StoreOptions { store: .None, key_prefix: .None, version_salt: .None, writable: false, max_range_gap_kib: .None, pack_validation: .Some("lazy") }
+
+        // Act: try to open the engine.
+        let result: Result<Engine, StartError> = try open_engine(directory.path(), options)
+
+        // Assert: the option is rejected without --store.
+        match move result {
+            .Ok(engine) => {
+                Engine.release(move engine)
+                assert false
+            },
+            .Err(error) => assert error.reason.contains("--pack-validation"),
+        }
+    }
+}

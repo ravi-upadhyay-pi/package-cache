@@ -1,0 +1,337 @@
+/// Tests for the connection loop, using real sockets and `grpc`'s client.
+namespace package_cache
+
+priv const WRITE_PATH: str = "/google.bytestream.ByteStream/Write"
+priv const READ_PATH: str = "/google.bytestream.ByteStream/Read"
+priv const CAPABILITIES_PATH: str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
+
+test "serveConnection_uploadLargerThanWindow_storesBlob" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a server and a blob larger than its receive window.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let gate: CallGate = CallGate.new()
+        let listener: std.os.Fd = listen_on_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let blob: Vec<u8> = patterned_bytes(8 * 1024 * 1024)
+        let digest: Digest = digest_of(blob.view_of())
+
+        // Act: upload it in batch-sized parts.
+        let committed: i64 = scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_clients(engine, gate, listener, 1) }
+            defer std.tasks.Task.join_ok(move server)
+            let channel: grpc.Channel = connect(listener)?
+            defer grpc.Channel.close(move channel)
+            upload(mut channel, digest, blob.view_of())?
+        }
+
+        // Assert: the size is confirmed and the stored file has the same bytes.
+        assert committed == digest.size.to_i64()
+        let .Some(path) = engine.locate_blob(digest, digest.size)? else { assert false; return }
+        assert std.sys.Fs.read(path)? == blob
+    }
+}
+
+test "serveConnection_downloadLargerThanWindow_returnsBlob" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a server with a blob several times larger than the client's receive window.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let gate: CallGate = CallGate.new()
+        let listener: std.os.Fd = listen_on_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let blob: Vec<u8> = patterned_bytes(24 * 1024 * 1024)
+        let digest: Digest = upload_blob(engine, blob.view_of())?
+
+        // Act: download it.
+        let downloaded: Vec<u8> = scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_clients(engine, gate, listener, 1) }
+            defer std.tasks.Task.join_ok(move server)
+            let channel: grpc.Channel = connect(listener)?
+            defer grpc.Channel.close(move channel)
+            download(mut channel, digest)?
+        }
+
+        // Assert: every byte came back.
+        assert downloaded == blob
+    }
+}
+
+test "serveConnection_wrongDigest_failsAndKeepsServing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a server and an upload whose bytes do not match its digest.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let gate: CallGate = CallGate.new()
+        let listener: std.os.Fd = listen_on_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        // Act: upload it, then make two more calls on the same connection.
+        let (wrong, unknown, valid): (Result<i64, grpc.Status>, Result<grpc.UnaryReply, grpc.Status>, Result<grpc.UnaryReply, grpc.Status>) = scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_clients(engine, gate, listener, 1) }
+            defer std.tasks.Task.join_ok(move server)
+            let channel: grpc.Channel = connect(listener)?
+            defer grpc.Channel.close(move channel)
+            let wrong: Result<i64, grpc.Status> = try upload(mut channel, digest_of(b"good"), b"evil")
+            let unknown: Result<grpc.UnaryReply, grpc.Status> = try channel.unary("/google.bytestream.ByteStream/QueryWriteStatus", b"", grpc.CallOptions.default())
+            let valid: Result<grpc.UnaryReply, grpc.Status> = try channel.unary(CAPABILITIES_PATH, b"", grpc.CallOptions.default())
+            (wrong, unknown, valid)
+        }
+
+        // Assert: each call has its own status and the connection survives.
+        assert code_of(wrong) is .InvalidArgument
+        assert code_of(unknown) is .Unimplemented
+        assert valid.is_ok()
+    }
+}
+
+test "serveConnection_manyUnfinishedUploads_doNotBlockOtherConnections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a server and 32 connections that each pause in the middle of an upload.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let gate: CallGate = CallGate.new()
+        let listener: std.os.Fd = listen_on_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let paused: std.sync.Semaphore = std.sync.Semaphore.new(0)
+        let resumed: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+        // Act: make a call on another connection while all uploads are paused, then let them finish.
+        let (paused_reply, finished): (Result<grpc.UnaryReply, grpc.Status>, u64) = scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_clients(engine, gate, listener, 33) }
+            defer std.tasks.Task.join_ok(move server)
+            let uploads: std.tasks.Task<u64, std.tasks.NoError> = fork { run_paused_uploads(listener, 32, paused, resumed) }
+            paused.acquire(32)
+            let paused_reply: Result<grpc.UnaryReply, grpc.Status> = try call_once(listener, CAPABILITIES_PATH)
+            resumed.release(32)
+            (paused_reply, std.tasks.Task.join_ok(move uploads))
+        }
+
+        // Assert: the call was answered and every upload still completed.
+        assert paused_reply.is_ok()
+        assert finished == 32
+        assert engine.flush()?.blobs_stored == 1
+    }
+}
+
+test "serveConnection_flush_waitsForUploadAndRefusesNewCalls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a server with one paused upload.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let gate: CallGate = CallGate.new()
+        let listener: std.os.Fd = listen_on_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let paused: std.sync.Semaphore = std.sync.Semaphore.new(0)
+        let resumed: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+        // Act: flush, wait until new calls are refused, and only then finish the upload.
+        let (finished, response): (u64, Result<package_cache.admin.FlushResponse, grpc.Status>) = scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_clients(engine, gate, listener, 3) }
+            defer std.tasks.Task.join_ok(move server)
+            let channel: grpc.Channel = connect(listener)?
+            defer grpc.Channel.close(move channel)
+            let uploads: std.tasks.Task<u64, std.tasks.NoError> = fork { run_paused_uploads(listener, 1, paused, resumed) }
+            // The client having sent its first part is not enough: the server must have started the call.
+            while !upload_started(directory.path()) {
+                std.time.sleep(std.time.millis(5))
+            }
+            let flushing: std.tasks.Task<package_cache.admin.FlushResponse, grpc.Status> = fork { request_flush(port)? }
+            while !(code_of(try channel.unary(CAPABILITIES_PATH, b"", grpc.CallOptions.default())) is .Unavailable) {
+                std.time.sleep(std.time.millis(5))
+            }
+            resumed.release(1)
+            (std.tasks.Task.join_ok(move uploads), std.tasks.Task.join(move flushing))
+        }
+
+        // Assert: the upload completed and is part of the summary.
+        assert finished == 1
+        assert response?.summary.contains("1 stored")
+    }
+}
+
+test "serveConnection_secondFlush_isRefusedAtOnce" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a server that another client is already flushing.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let gate: CallGate = CallGate.new()
+        let listener: std.os.Fd = listen_on_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert gate.close()
+
+        // Act: flush it again.
+        let second: Result<package_cache.admin.FlushResponse, grpc.Status> = scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_clients(engine, gate, listener, 1) }
+            defer std.tasks.Task.join_ok(move server)
+            try request_flush(port)
+        }
+
+        // Assert: the second client gets an answer instead of waiting forever.
+        assert code_of(second) is .Unavailable
+    }
+}
+
+test "serveConnection_changedResourceName_failsInvalidArgument" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } {
+        // Arrange: a server and two parts that name different blobs.
+        let directory: std.r#test.TempDir = std.r#test.TempDir.with_prefix("package-cache-")?
+        defer std.r#test.TempDir.close(move directory) ?? ()
+        let engine: Engine = Engine.open(directory.path())?
+        defer Engine.release(move engine)
+        let gate: CallGate = CallGate.new()
+        let listener: std.os.Fd = listen_on_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let digest: Digest = digest_of(b"hello world")
+        let other: Digest = digest_of(b"other")
+
+        // Act: send both parts in one upload.
+        let reply: Result<Option<Vec<u8>>, grpc.Status> = scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { serve_clients(engine, gate, listener, 1) }
+            defer std.tasks.Task.join_ok(move server)
+            let channel: grpc.Channel = connect(listener)?
+            defer grpc.Channel.close(move channel)
+            let (sender, receiver): (grpc.CallSender, grpc.CallReceiver) = channel.client_stream(WRITE_PATH, grpc.CallOptions.default())?
+            channel.send(sender, write_part(digest, 0, b"hello ", false).view_of())?
+            channel.send_last(sender, write_part(other, 6, b"world", true).view_of())?
+            try channel.recv(receiver)
+        }
+
+        // Assert: the upload is refused.
+        assert code_of(reply) is .InvalidArgument
+        assert !has_blob(engine, digest)
+    }
+}
+
+/// Serves `count` connections at the same time, one each, and returns when all have ended.
+priv fn serve_clients(engine: Engine, gate: CallGate, listener: std.os.Fd, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..count {
+            tasks.push_linear(fork { serve_client(engine, gate, listener) })
+        }
+        for task in move tasks {
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+priv fn serve_client(engine: Engine, gate: CallGate, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(peer) = move accepted else { return }
+    let _ = serve_connection(engine, gate, move peer)
+}
+
+/// Starts `count` uploads that pause halfway, and returns how many completed after being resumed.
+priv fn run_paused_uploads(listener: std.os.Fd, count: u64, paused: std.sync.Semaphore, resumed: std.sync.Semaphore) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), grpc.Status>> = Vec.new_linear()
+        for _ in 0..count {
+            tasks.push_linear(fork { run_paused_upload(listener, paused, resumed)? })
+        }
+        let completed: u64 = 0
+        for task in move tasks {
+            if std.tasks.Task.join(move task) is .Ok(_) { completed += 1 }
+        }
+        completed
+    }
+}
+
+priv fn run_paused_upload(listener: std.os.Fd, paused: std.sync.Semaphore, resumed: std.sync.Semaphore)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let digest: Digest = digest_of(b"hello world")
+    let channel: grpc.Channel = connect(listener)?
+    defer grpc.Channel.close(move channel)
+    let (sender, receiver): (grpc.CallSender, grpc.CallReceiver) = channel.client_stream(WRITE_PATH, grpc.CallOptions.default())?
+    channel.send(sender, write_part(digest, 0, b"hello ", false).view_of())?
+    paused.release(1)
+    resumed.acquire(1)
+    channel.send_last(sender, write_part(digest, 6, b"world", true).view_of())?
+    let _ = channel.recv(receiver)? ?? fail grpc.Status.internal("no reply to the upload")
+}
+
+/// Returns whether the server has written the first part of an upload.
+priv fn upload_started(work_dir: str) -> bool needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$work_dir/staging")
+    !(entries ?? []).is_empty()
+}
+
+priv fn call_once(listener: std.os.Fd, path: str) -> grpc.UnaryReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let channel: grpc.Channel = connect(listener)?
+    defer grpc.Channel.close(move channel)
+    channel.unary(path, b"", grpc.CallOptions.default())?
+}
+
+priv fn listen_on_loopback() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let address: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), 0)
+    std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 64 })?
+}
+
+priv fn connect(listener: std.os.Fd) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let port: u16 = std.sys.Net.local_port(listener) catch { _ => fail grpc.Status.internal("the listener has no port") }
+    grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips())?
+}
+
+priv fn write_part(digest: Digest, offset: u64, bytes: [u8], is_last: bool) -> Vec<u8> {
+    google.bytestream.WriteRequest.encode(google.bytestream.WriteRequest {
+        resource_name: "uploads/test/blobs/${digest.hash}/${digest.size}",
+        write_offset: offset.to_i64(),
+        finish_write: is_last,
+        data: bytes.to_vec(),
+    })
+}
+
+/// Uploads `bytes` in batch-sized parts and returns the size confirmed by the server. `grpc`'s client
+/// reads window updates only while receiving, so more than about 8 MiB would overflow its send buffer.
+priv fn upload(mut channel: grpc.Channel, digest: Digest, bytes: [u8]) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    // A finished call tells the client how large the server's window is.
+    let _ = channel.unary(CAPABILITIES_PATH, b"", grpc.CallOptions.default())?
+    let (sender, receiver): (grpc.CallSender, grpc.CallReceiver) = channel.client_stream(WRITE_PATH, grpc.CallOptions.default())?
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let end: u64 = std.num.min<u64>(offset + MAX_BATCH_BYTES, bytes.len())
+        channel.send(sender, write_part(digest, offset, bytes[offset..end], end == bytes.len()).view_of())?
+        offset = end
+    }
+    channel.half_close(sender)?
+    let reply: Vec<u8> = channel.recv(receiver)? ?? fail grpc.Status.internal("no reply to the upload")
+    channel.release(receiver)
+    let decoded: google.bytestream.WriteResponse = google.bytestream.WriteResponse.decode(reply.view_of(), proto.Options.standard()) catch { _ => fail grpc.Status.internal("bad reply") }
+    decoded.committed_size
+}
+
+priv fn download(mut channel: grpc.Channel, digest: Digest) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request: google.bytestream.ReadRequest = google.bytestream.ReadRequest { resource_name: "blobs/${digest.hash}/${digest.size}" }
+    let receiver: grpc.CallReceiver = channel.server_stream(READ_PATH, google.bytestream.ReadRequest.encode(request).view_of(), grpc.CallOptions.default())?
+    let bytes: Vec<u8> = []
+    while channel.recv(receiver)? is .Some(reply) {
+        let part: google.bytestream.ReadResponse = google.bytestream.ReadResponse.decode(reply.view_of(), proto.Options.standard()) catch { _ => fail grpc.Status.internal("bad reply") }
+        bytes.push_bytes(part.data.view_of())
+    }
+    channel.release(receiver)
+    bytes
+}
+
+priv fn code_of<T>(outcome: Result<T, grpc.Status>) -> grpc.Code {
+    match outcome { .Ok(_) => .Ok, .Err(status) => status.code }
+}
