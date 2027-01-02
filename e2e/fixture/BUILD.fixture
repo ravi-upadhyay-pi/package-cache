@@ -1,17 +1,8 @@
-load(":defs.bzl", "generated")
+repo(name: "package_cache_e2e")
+load("defs.weld", defs)
 
-generated(
-    name = "file",
-    size_bytes = 16,
-)
+defs.generated(name: "file", size_bytes: 16)
+defs.generated(name: "directory", is_directory: true)
 
-generated(
-    name = "directory",
-    is_directory = True,
-)
-
-# Large enough to need `ByteStream` and many flow-control windows.
-generated(
-    name = "large",
-    size_bytes = 67108864,
-)
+// Large enough to need `ByteStream` and many flow-control windows.
+defs.generated(name: "large", size_bytes: 67108864)

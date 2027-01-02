@@ -53,7 +53,7 @@ async function main() {
 async function runLocal(binary) {
   await withWorkspace(binary, [], async (context) => {
     const coldChecksums = buildAndChecksum(context.projectDir, 'cold');
-    runWeld(context.projectDir, ['--json', 'clean']);
+    runWeldText(context.projectDir, ['clean']);
     const warmChecksums = buildAndChecksum(context.projectDir, 'warm');
     assertEqual(warmChecksums, coldChecksums, 'warm build outputs differ from cold build');
     const summary = await flushAndWait(context);
@@ -109,10 +109,10 @@ async function withWorkspace(binary, serverArgs, action) {
 }
 
 function renderLocalConfig(port) {
-  const lines = [`cache(address = "grpc://127.0.0.1:${port}", upload = True, tls = False)`];
+  const lines = [`cache(address: "grpc://127.0.0.1:${port}", upload: true, tls: false)`];
   const nodePath = resolveNodePath();
   if (nodePath !== DEFAULT_NODE_PATH) {
-    lines.push(`config(e2e = {"node_path": "${escapeStarlarkString(nodePath)}"})`);
+    lines.push(`config({e2e: {node_path: "${escapeWeldString(nodePath)}"}})`);
   }
   return `${lines.join('\n')}\n`;
 }
@@ -122,7 +122,7 @@ function resolveNodePath() {
   return hasDefaultNode ? DEFAULT_NODE_PATH : dirname(process.execPath);
 }
 
-function escapeStarlarkString(value) {
+function escapeWeldString(value) {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
@@ -185,7 +185,8 @@ function buildAndChecksum(projectDir, expectMode) {
   if (!output.ok) {
     throw new Error(`weld build failed: ${output.error ?? 'unknown error'}`);
   }
-  const { action_cache_lookups: lookups, action_cache_hits: hits } = output.stats;
+  const { cache_lookups: lookups, cache_local_hits: localHits, cache_remote_hits: remoteHits } = output.stats;
+  const hits = localHits + remoteHits;
   if (expectMode === 'cold' && hits !== 0) {
     throw new Error(`expected 0 cache hits on cold build, got ${hits}/${lookups}`);
   }
@@ -193,9 +194,10 @@ function buildAndChecksum(projectDir, expectMode) {
     throw new Error(`expected 100% cache hits on warm build, got ${hits}/${lookups}`);
   }
   const lines = [];
-  for (const item of output.materialized) {
-    const fullPath = resolve(projectDir, item.path);
-    collectChecksums(item.label, fullPath, fullPath, lines);
+  for (let i = 0; i < output.outputs.length; i++) {
+    const fullPath = resolve(projectDir, output.outputs[i]);
+    const label = TARGETS[i] ?? output.outputs[i];
+    collectChecksums(label, fullPath, fullPath, lines);
   }
   if (lines.length === 0) {
     throw new Error('weld build produced no materialized files');
@@ -219,6 +221,10 @@ function collectChecksums(label, rootPath, currentPath, lines) {
 }
 
 function runWeld(projectDir, args) {
+  return JSON.parse(runWeldText(projectDir, args));
+}
+
+function runWeldText(projectDir, args) {
   const result = spawnSync('weld', ['--no-daemon', ...args], { cwd: projectDir, encoding: 'utf8' });
   if (result.error) {
     throw result.error;
@@ -226,7 +232,7 @@ function runWeld(projectDir, args) {
   if (result.status !== 0) {
     throw new Error(`weld ${args.join(' ')} exited with ${result.status}:\n${result.stdout}\n${result.stderr}`);
   }
-  return JSON.parse(result.stdout);
+  return result.stdout;
 }
 
 async function flushAndWait(context) {

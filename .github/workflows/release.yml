@@ -19,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ravi-upadhyay-pi/setup-ci/weld@main
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.3.0
         with:
           cache-key-prefix: weld-reapi-cache-release
         env:

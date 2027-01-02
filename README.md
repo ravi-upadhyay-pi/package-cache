@@ -31,8 +31,8 @@ It listens on `127.0.0.1` only, and opens the port once it is ready, so a succes
 
 Add this to the project's `.weld.local`:
 
-```python
-cache(address = "grpc://127.0.0.1:8980", upload = True, tls = False)
+```text
+cache(address: "grpc://127.0.0.1:8980", upload: true, tls: false)
 ```
 
 Stop the server after the build:
@@ -63,5 +63,5 @@ If GitHub does not answer while the server starts, it begins with an empty cache
 ```sh
 weld build //...
 weld test //...
-node e2e/run_e2e.mjs local "$(node -e 'console.log(JSON.parse(require("node:child_process").execFileSync("weld", ["--json", "build", "//package_cache:package_cache"], { encoding: "utf8" })).materialized[0].path)')"
+node e2e/run_e2e.mjs local "$(node -e 'console.log(JSON.parse(require("node:child_process").execFileSync("weld", ["--json", "build", "//package_cache:package_cache"], { encoding: "utf8" })).outputs[0])')"
 ```
