@@ -3,23 +3,23 @@ repo(name: "package_cache")
 git_dep(
     name: "rules_proto",
     url: "https://github.com/ravi-upadhyay-pi/rules-proto.git",
-    rev: "7701fa8313ba43219d1091837198451908ce4fc9",
+    rev: "0488e410038ec3c1619f43782c761da1b3c95bda",
 )
 
 git_dep(
     name: "third_party_proto",
     url: "https://github.com/ravi-upadhyay-pi/third-party-proto.git",
-    rev: "9d360f32b50b44d787a65e004ff078d074de6cee",
+    rev: "5fdac2c31fc6a59ff357f139d4378217df0531d9",
 )
 
 git_dep(
     name: "rules_blood",
     url: "https://github.com/ravi-upadhyay-pi/rules-blood.git",
-    rev: "c6d67d382b93946c9aa7f0718554de0c56b67bed",
+    rev: "0a844de04cbbd20c9f97502fcbbd27e2cd638252",
 )
 
 git_dep(
     name: "rules_blood_proto",
     url: "https://github.com/ravi-upadhyay-pi/rules-blood-proto.git",
-    rev: "5483e80891c272cbf5427dbadfc6e50581eedf7f",
+    rev: "55eddb6437e1c24b78e514972213ec9c876f7e27",
 )

@@ -15,7 +15,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.3.0
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
         env:
           POST_JOB_STATUS: ${{ job.status }}
       - run: weld build //...
@@ -30,7 +30,7 @@ jobs:
       key-prefix: pc-e2e-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.3.0
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
         env:
           POST_JOB_STATUS: ${{ job.status }}
       - run: |
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.3.0
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.4.0
         with:
           enable-cache: 'false'
         env:
